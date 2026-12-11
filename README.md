@@ -11,9 +11,17 @@ Windows desktop app, built with PySide6 (Qt) and yt-dlp.
 
 - **Reads bookmarks** from Chrome, Edge, Brave, Opera, Opera GX, Vivaldi and Firefox, per profile. You tick the profiles you want. An exported bookmarks `.html` file also works.
 - **Removes duplicates.** `www.`, `m.`, tracking parameters (`utm_*`, `fbclid`, ...), `#fragments`, trailing slashes, and `youtu.be` / `/shorts/` forms of the same YouTube video count as one link.
-- **Two speed controls, set with a preset, a slider or a box.** *Downloads at once* is how many different links run together (1 to 32), so you can keep your network from being exhausted. *Chunks per file* is how many parallel connections one file uses (1 to 32). Plain http files are split into byte ranges, HLS/DASH streams into fragments. The Progress column shows one segment per chunk, and links over the limit wait as *Queued*.
+- **Two speed controls, under Settings.** Pick a preset (Gentle, Balanced, Maximum) or set each with a slider or a box. *Downloads at once* is how many different links run together (1 to 32), so you can keep your network from being exhausted. *Chunks per file* is how many parallel connections one file uses (1 to 32). Plain http files are split into byte ranges, HLS/DASH streams into fragments. The Progress column shows one segment per chunk, the readouts above the table show the combined speed and open connections, and links over the limit wait as *Queued*.
 - **Saves mp4, 720p at most.** Adaptive streams are capped at 720p; a larger file or another container is converted with ffmpeg.
 - **Resumes.** The queue is stored in `%APPDATA%\MarkGrab\state.db`. Pause or close the app and unfinished downloads continue from their partial files. Links finished earlier are not queued again.
+
+## Using it
+
+The left rail has the download lists (Queue, Downloading, Finished, Problems, All links, each with a live count), then **Sources** and **Settings**.
+
+1. **Sources:** tick the browser profiles (or add an exported bookmarks file) and press **Scan bookmarks**. The page shows how many bookmarks were read, how many duplicates were removed and how many links are new.
+2. **Queue:** press **Start**. **Pause** keeps partial files; **Resume** continues from them. **Retry problems** puts failed links back in the queue.
+3. **Settings:** speed, deep detection, cookies from a browser, proxy and the save folder.
 
 ## Finding the video
 

@@ -1,99 +1,174 @@
 """MarkGrab: pick browsers, scan bookmarks, drop duplicates, download the videos (mp4, max 720p).
 
-An Operate-mode tool UI: restrained palette, one accent used only for the primary action,
-progress and selection. Design tokens live in T. Flat surfaces, sentence-case labels, visible
-keyboard focus, no decoration."""
+An Operate-mode desktop tool. Layout: a left rail (downloads by state, then Sources and Settings),
+one page at a time on the right. The Downloads page is the working surface: header with the one
+primary action, live readouts, then the table. Sources and Settings are quiet pages you visit once.
+Design tokens live in T; icons are Lucide paths drawn at run time in the colour they are used in."""
 from __future__ import annotations
 
+import ctypes
 import os
+import re
 import sys
 import threading
 import time
 import traceback
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QObject, QSettings, QSortFilterProxyModel, Qt,
-                            QTimer, QUrl, Signal)
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QGuiApplication, QPainter
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog,
-                               QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
-                               QProgressBar, QPushButton, QScrollArea, QSlider, QSpinBox, QStackedWidget, QStyle, QStyledItemDelegate,
-                               QTableView, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QFrame)
+from PySide6.QtCore import (QAbstractTableModel, QByteArray, QModelIndex, QObject, QPointF, QRectF, QSettings,
+                            QSortFilterProxyModel, Qt, QTimer, QUrl, Signal)
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox,
+                               QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+                               QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSlider,
+                               QSizePolicy, QSpinBox, QStackedWidget, QStyle, QStyledItemDelegate, QTableView, QVBoxLayout, QWidget)
 
 from . import __version__, bookmarks, engine, state as st
 from .manager import MAX_WORKERS, Manager
 
 
 class T:  # design tokens
-    bg, surface, surface2, line = "#12151a", "#1a1e25", "#232933", "#2d3440"
-    text, muted = "#e9edf2", "#a3adbb"
-    accent, accent_text = "#3ddc97", "#08140e"
-    warn, warn_bg, danger = "#f2b84b", "#262014", "#ff7b7b"
+    bg, rail, surface, surface2, line = "#0c0f14", "#10141b", "#151a22", "#1d2430", "#262f3c"
+    text, muted, faint = "#e8edf3", "#93a0b2", "#6f7c8f"
+    accent, accent_text, accent_hover = "#3ddc97", "#06130d", "#63e8b0"
+    run = "#5cb8ff"  # a download in motion; green is kept for the action and for done
+    warn, warn_bg, danger = "#f2b84b", "#231d10", "#ff7b7b"
     font = "Segoe UI Variable Text, Segoe UI, sans-serif"
+    mono = "Consolas, Cascadia Mono, monospace"
 
 
 QSS = f"""
 * {{ font-family: {T.font}; font-size: 13px; color: {T.text}; }}
-QMainWindow, QWidget#root {{ background: {T.bg}; }}
-QWidget#side {{ background: {T.surface}; border-right: 1px solid {T.line}; }}
-QLabel#h1 {{ font-size: 20px; font-weight: 600; }}
+QMainWindow, QWidget#root, QWidget#page {{ background: {T.bg}; }}
+QWidget#rail {{ background: {T.rail}; border-right: 1px solid {T.line}; }}
+QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; border: 0; }}
+QLabel {{ background: transparent; }}
+QLabel#brand {{ font-size: 17px; font-weight: 700; }}
+QLabel#h1 {{ font-size: 20px; font-weight: 650; }}
 QLabel#h2 {{ font-size: 14px; font-weight: 600; }}
 QLabel#muted {{ color: {T.muted}; }}
-QLabel#detail {{ color: {T.muted}; padding: 2px 0; }}
+QLabel#small {{ color: {T.faint}; font-size: 12px; }}
+QLabel#value {{ font-family: {T.mono}; font-size: 15px; font-weight: 600; }}
+QLabel#cap {{ color: {T.muted}; font-size: 12px; }}
+QLabel#detail {{ color: {T.muted}; padding: 0; }}
 QLabel#empty {{ color: {T.muted}; font-size: 14px; }}
-QLabel#banner {{ background: {T.warn_bg}; border: 1px solid {T.warn}; border-radius: 8px; padding: 10px 12px; }}
-QFrame#rule {{ background: {T.line}; max-height: 1px; min-height: 1px; }}
-QPushButton {{ background: {T.surface2}; border: 1px solid {T.line}; border-radius: 8px; padding: 8px 14px; }}
-QPushButton:hover {{ border-color: {T.muted}; }}
+QLabel#emptyTitle {{ font-size: 17px; font-weight: 600; }}
+QLabel#banner {{ background: {T.warn_bg}; border: 1px solid {T.warn}; border-radius: 10px; padding: 10px 14px; }}
+QFrame#rule {{ background: {T.line}; max-height: 1px; min-height: 1px; border: 0; }}
+QFrame#vrule {{ background: {T.line}; max-width: 1px; min-width: 1px; border: 0; }}
+QFrame#panel {{ background: {T.surface}; border: 1px solid {T.line}; border-radius: 12px; }}
+QPushButton {{ background: {T.surface2}; border: 1px solid {T.line}; border-radius: 9px; padding: 8px 14px; }}
+QPushButton:hover {{ border-color: {T.faint}; }}
 QPushButton:pressed {{ background: {T.line}; }}
-QPushButton:disabled {{ color: #7d8696; background: {T.surface}; border-color: {T.line}; }}
+QPushButton:disabled {{ color: {T.faint}; background: {T.surface}; border-color: {T.line}; }}
 QPushButton:focus {{ border: 2px solid {T.accent}; padding: 7px 13px; }}
-QPushButton#primary {{ background: {T.accent}; border-color: {T.accent}; color: {T.accent_text}; font-weight: 600; }}
-QPushButton#primary:hover {{ background: #5be6ac; }}
-QPushButton#primary:disabled {{ background: {T.surface2}; border-color: {T.line}; color: #7d8696; }}
-QPushButton#tab {{ background: transparent; border: 1px solid transparent; color: {T.muted}; padding: 6px 12px; }}
-QPushButton#tab:hover {{ color: {T.text}; }}
-QPushButton#tab:checked {{ background: {T.surface2}; border-color: {T.line}; color: {T.text}; }}
-QPushButton#tab:focus {{ border: 2px solid {T.accent}; padding: 5px 11px; }}
-QLineEdit, QComboBox {{ background: {T.bg}; border: 1px solid {T.line}; border-radius: 8px; padding: 7px 10px;
+QPushButton#primary {{ background: {T.accent}; border-color: {T.accent}; color: {T.accent_text}; font-weight: 650; }}
+QPushButton#primary:hover {{ background: {T.accent_hover}; border-color: {T.accent_hover}; }}
+QPushButton#primary:disabled {{ background: {T.surface2}; border-color: {T.line}; color: {T.faint}; }}
+QPushButton#ghost {{ background: transparent; border-color: transparent; color: {T.muted}; }}
+QPushButton#ghost:hover {{ background: {T.surface2}; color: {T.text}; }}
+QPushButton#ghost:disabled {{ color: {T.faint}; background: transparent; }}
+QPushButton#ghost:focus {{ border: 2px solid {T.accent}; padding: 7px 13px; }}
+QPushButton#seg {{ background: {T.surface}; padding: 7px 16px; }}
+QPushButton#seg:checked {{ background: {T.surface2}; border: 1px solid {T.accent}; color: {T.text}; font-weight: 600; }}
+QPushButton#seg:focus {{ border: 2px solid {T.accent}; padding: 6px 15px; }}
+QLineEdit, QComboBox, QSpinBox {{ background: {T.surface}; border: 1px solid {T.line}; border-radius: 9px; padding: 7px 10px;
     selection-background-color: {T.accent}; selection-color: {T.accent_text}; }}
-QLineEdit:focus, QComboBox:focus {{ border: 2px solid {T.accent}; padding: 6px 9px; }}
-QComboBox QAbstractItemView {{ background: {T.surface2}; selection-background-color: {T.line}; }}
-QTreeWidget, QTableView {{ background: {T.bg}; border: 1px solid {T.line}; border-radius: 8px; outline: 0; }}
-QTreeWidget::item {{ padding: 5px 2px; }}
-QTableView {{ gridline-color: transparent; alternate-background-color: {T.surface}; }}
-QTableView::item {{ padding: 0 8px; border: 0; }}
-QTableView::item:selected, QTreeWidget::item:selected {{ background: {T.surface2}; color: {T.text}; }}
-QTableView:focus, QTreeWidget:focus {{ border: 2px solid {T.accent}; }}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{ border: 1px solid {T.accent}; }}
+QLineEdit:disabled {{ color: {T.faint}; }}
+QComboBox::drop-down {{ border: 0; width: 24px; }}
+QComboBox QAbstractItemView {{ background: {T.surface2}; border: 1px solid {T.line}; selection-background-color: {T.line};
+    outline: 0; }}
+QSpinBox::up-button, QSpinBox::down-button {{ width: 0; border: 0; }}
+QTableView {{ background: {T.bg}; border: 1px solid {T.line}; border-radius: 12px; outline: 0; gridline-color: transparent; }}
+QTableView::item {{ border: 0; }}
+QTableView:focus {{ border: 1px solid {T.accent}; }}
+QHeaderView {{ background: transparent; }}
 QHeaderView::section {{ background: {T.surface}; color: {T.muted}; border: 0; border-bottom: 1px solid {T.line};
-    padding: 8px; font-weight: 500; }}
-QProgressBar {{ background: {T.line}; border: 0; border-radius: 3px; max-height: 6px; min-height: 6px; }}
-QProgressBar::chunk {{ background: {T.accent}; border-radius: 3px; }}
-QCheckBox {{ spacing: 8px; }}
-QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid {T.muted}; border-radius: 4px; background: {T.bg}; }}
-QCheckBox::indicator:checked {{ background: {T.accent}; border-color: {T.accent}; }}
-QCheckBox:focus {{ color: {T.accent}; }}
+    padding: 9px 12px; font-size: 12px; font-weight: 500; }}
+QHeaderView::section:first {{ border-top-left-radius: 11px; }}
+QHeaderView::section:last {{ border-top-right-radius: 11px; }}
+QProgressBar {{ background: {T.line}; border: 0; max-height: 3px; min-height: 3px; }}
+QProgressBar::chunk {{ background: {T.accent}; }}
 QSlider::groove:horizontal {{ height: 4px; background: {T.line}; border-radius: 2px; }}
 QSlider::sub-page:horizontal {{ background: {T.accent}; border-radius: 2px; }}
-QSlider::handle:horizontal {{ width: 16px; height: 16px; margin: -6px 0; border-radius: 8px; background: {T.text}; }}
+QSlider::handle:horizontal {{ width: 16px; height: 16px; margin: -6px 0; border-radius: 8px; background: {T.text};
+    border: 2px solid {T.bg}; }}
+QSlider::handle:horizontal:hover {{ background: {T.accent_hover}; }}
 QSlider::handle:horizontal:focus {{ background: {T.accent}; }}
-QScrollBar:vertical {{ background: transparent; width: 10px; }}
-QScrollBar::handle:vertical {{ background: {T.line}; border-radius: 5px; min-height: 30px; }}
-QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
-QMenu {{ background: {T.surface2}; border: 1px solid {T.line}; padding: 4px; }}
-QMenu::item {{ padding: 6px 18px; border-radius: 4px; }}
+QScrollBar:vertical {{ background: transparent; width: 12px; margin: 2px; }}
+QScrollBar::handle:vertical {{ background: {T.line}; border-radius: 4px; min-height: 36px; }}
+QScrollBar::handle:vertical:hover {{ background: {T.faint}; }}
+QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{ height: 0; background: none; }}
+QMenu {{ background: {T.surface2}; border: 1px solid {T.line}; border-radius: 10px; padding: 5px; }}
+QMenu::item {{ padding: 7px 20px; border-radius: 6px; }}
 QMenu::item:selected {{ background: {T.line}; }}
+QToolTip {{ background: {T.surface2}; color: {T.text}; border: 1px solid {T.line}; padding: 5px 8px; }}
 """
 
 LABEL = {st.PENDING: "Queued", st.RUNNING: "Downloading", st.DONE: "Done", st.FAILED: "Failed",
          st.NOMEDIA: "No video found"}
-COLOR = {st.DONE: T.accent, st.FAILED: T.danger, st.NOMEDIA: T.warn, st.RUNNING: T.text, st.PENDING: T.muted}
+COLOR = {st.DONE: T.accent, st.FAILED: T.danger, st.NOMEDIA: T.warn, st.RUNNING: T.run, st.PENDING: T.faint}
 MAX_CHUNKS = 32
-PRESETS = [("Gentle (2 files x 4 chunks)", 2, 4), ("Balanced (8 files x 8 chunks)", 8, 8),
-           ("Maximum (32 files x 32 chunks)", 32, 32)]  # name, files at once, chunks per file
-COLS = ["Title", "Site", "Status", "Progress"]
-TABS = [("Queue", "Unfinished"), ("Downloading", "Downloading"), ("Finished", "Finished"),
-        ("Problems", "Problems"), ("All", "All")]
+PRESETS = [("Gentle", 2, 4), ("Balanced", 8, 8), ("Maximum", 32, 32)]  # name, downloads at once, chunks per file
+COLS = ["Name", "Status", "Progress", "Speed"]
+NAV = [("Queue", "Unfinished", "clock"), ("Downloading", "Downloading", "download"),
+       ("Finished", "Finished", "check"), ("Problems", "Problems", "alert"), ("All links", "All", "layers")]
+TITLE = {mode: name for name, mode, _i in NAV}
+_SPEED = re.compile(r"([\d.]+)\s*MB/s")
+
+# Lucide icon paths (24 x 24, stroke only)
+ICONS = {
+    "download": '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/>'
+                '<line x1="12" x2="12" y1="15" y2="3"/>',
+    "clock": '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+    "check": '<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>',
+    "alert": '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/>'
+             '<path d="M12 9v4"/><path d="M12 17h.01"/>',
+    "layers": '<path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/>'
+              '<path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/>',
+    "bookmark": '<path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/>',
+    "sliders": '<line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/>'
+               '<line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/>'
+               '<line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/>',
+    "play": '<polygon points="6 3 20 12 6 21 6 3"/>',
+    "pause": '<rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/>',
+    "retry": '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
+    "folder": '<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>',
+    "search": '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+    "file-plus": '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>'
+                 '<path d="M9 15h6"/><path d="M12 18v-6"/>',
+}
+_pix_cache: dict = {}
+
+
+def _dpr() -> float:
+    s = QGuiApplication.primaryScreen()
+    return s.devicePixelRatio() if s else 1.0
+
+
+def pixmap(name: str, color: str, size: int = 18) -> QPixmap:
+    key = (name, color, size)
+    if key not in _pix_cache:
+        dpr = _dpr()
+        svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{color}" '
+               f'stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">{ICONS[name]}</svg>')
+        pm = QPixmap(int(size * dpr), int(size * dpr))
+        pm.fill(Qt.transparent)
+        pm.setDevicePixelRatio(dpr)
+        p = QPainter(pm)
+        QSvgRenderer(QByteArray(svg.encode())).render(p, QRectF(0, 0, size, size))
+        p.end()
+        _pix_cache[key] = pm
+    return _pix_cache[key]
+
+
+def icon(name: str, color: str = T.text, size: int = 18) -> QIcon:
+    ic = QIcon()
+    ic.addPixmap(pixmap(name, color, size), QIcon.Normal)
+    ic.addPixmap(pixmap(name, T.faint, size), QIcon.Disabled)
+    return ic
 
 
 def fmt_eta(sec: float) -> str:
@@ -109,20 +184,23 @@ class Bridge(QObject):  # worker threads -> Qt thread
     scanned = Signal(object)
 
 
+# ---- model -----------------------------------------------------------------------------------
 class JobModel(QAbstractTableModel):
     def __init__(self):
         super().__init__()
         self.rows: list[dict] = []
         self.pos: dict[str, int] = {}
         self.parts: dict[str, list] = {}  # key -> progress of each chunk (shared with the Manager)
+        self.live: dict[str, float] = {}  # running key -> MB/s, so the totals never scan 48k rows
 
     def load(self, db_rows: list[tuple]) -> None:
         self.beginResetModel()
-        self.rows = [dict(key=k, url=u, title=t or u, site=urlsplit(u).hostname or "", status=s, path=p, error=e,
-                          pct=100.0 if s == st.DONE else 0.0, text="", old=(s == st.DONE),
-                          hay=f"{t or ''} {u}".lower())
+        self.rows = [dict(key=k, url=u, title=t or u, site=(urlsplit(u).hostname or "").removeprefix("www."),
+                          status=s, path=p, error=e, pct=100.0 if s == st.DONE else 0.0, text="", speed="",
+                          old=(s == st.DONE), hay=f"{t or ''} {u}".lower())
                      for k, u, t, _src, s, p, e in db_rows]
         self.pos = {r["key"]: i for i, r in enumerate(self.rows)}
+        self.live.clear()
         self.endResetModel()
 
     def apply(self, ups: dict[str, tuple]) -> None:
@@ -131,10 +209,21 @@ class JobModel(QAbstractTableModel):
             if i is None:
                 continue
             r = self.rows[i]
-            r.update(status=status, pct=pct, text=text, parts=self.parts.get(key) if status == st.RUNNING else None)
+            m = _SPEED.search(text or "")
+            r.update(status=status, pct=pct, text=text, speed=f"{m.group(1)} MB/s" if m else "",
+                     parts=self.parts.get(key) if status == st.RUNNING else None)
+            if status == st.RUNNING:
+                self.live[key] = float(m.group(1)) if m else 0.0
+            else:
+                self.live.pop(key, None)
             if path:
                 r["path"] = path
             self.dataChanged.emit(self.index(i, 0), self.index(i, len(COLS) - 1))
+
+    def totals(self) -> tuple[float, int]:
+        """Combined MB/s and number of open connections across the running downloads."""
+        conns = sum(max(len(self.parts.get(k) or ()), 1) for k in self.live)
+        return sum(self.live.values()), conns
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.rows)
@@ -146,20 +235,24 @@ class JobModel(QAbstractTableModel):
         if orientation == Qt.Horizontal and role == Qt.DisplayRole:
             return COLS[section]
 
+    def status_text(self, r: dict) -> str:
+        if r["status"] == st.RUNNING and r["text"] and not r["speed"]:
+            return r["text"][:1].upper() + r["text"][1:]
+        return LABEL[r["status"]]
+
     def data(self, index, role=Qt.DisplayRole):
         r, c = self.rows[index.row()], index.column()
         if role == Qt.DisplayRole:
             if c == 0:
                 return r["title"]
             if c == 1:
-                return r["site"].removeprefix("www.")
+                return self.status_text(r)
             if c == 2:
-                return r["text"] if r["status"] == st.RUNNING and r["text"] else LABEL[r["status"]]
-        elif role == Qt.ForegroundRole and c == 2:
-            return QColor(COLOR[r["status"]])
-        elif role == Qt.ToolTipRole:
-            return (r["error"] or r["url"]) if c in (0, 2) else r["url"]
-        elif role == Qt.UserRole:
+                return f"{r['pct']:.0f}%" if r["status"] in (st.RUNNING, st.DONE) else ""
+            return r["speed"]
+        if role == Qt.ToolTipRole:
+            return (r["error"] or r["url"]) if c in (0, 1) else r["url"]
+        if role == Qt.UserRole:
             return r
 
 
@@ -183,57 +276,228 @@ class FilterProxy(QSortFilterProxyModel):
         return not (s == st.DONE and r["old"])  # Queue: hide links finished in earlier runs
 
 
-class BarDelegate(QStyledItemDelegate):
+# ---- widgets ---------------------------------------------------------------------------------
+class NavItem(QAbstractButton):
+    """Left-rail entry: icon, label, and an optional count on the right. Painted, so it can show
+    all of it in one hit target with a visible keyboard focus ring."""
+
+    def __init__(self, text: str, icon_name: str):
+        super().__init__()
+        self.setText(text)
+        self.icon_name, self.count = icon_name, None
+        self.setCheckable(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.TabFocus)  # the ring shows for keyboard users only
+        self.setAttribute(Qt.WA_Hover)
+        self.setFixedHeight(38)
+        self.mono = QFont("Consolas")
+        self.mono.setPixelSize(13)
+
+    def set_count(self, n: int | None) -> None:
+        if n != self.count:
+            self.count = n
+            self.update()
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = self.rect()
+        if self.isChecked():
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(T.surface2))
+            p.drawRoundedRect(r, 9, 9)
+        elif self.underMouse():
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 255, 255, 12))
+            p.drawRoundedRect(r, 9, 9)
+        if self.hasFocus():
+            p.setPen(QPen(QColor(T.accent), 2))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 9, 9)
+        col = T.text if self.isChecked() else T.muted
+        p.drawPixmap(12, (r.height() - 18) // 2, pixmap(self.icon_name, T.accent if self.isChecked() else col))
+        p.setPen(QColor(col))
+        p.setFont(self.font())
+        p.drawText(r.adjusted(42, 0, -70, 0), Qt.AlignVCenter | Qt.AlignLeft,
+                   p.fontMetrics().elidedText(self.text(), Qt.ElideRight, r.width() - 112))
+        if self.count is not None:
+            p.setFont(self.mono)
+            p.setPen(QColor(T.text if self.isChecked() else T.faint))
+            p.drawText(r.adjusted(0, 0, -12, 0), Qt.AlignVCenter | Qt.AlignRight, f"{self.count:,}")
+
+
+class Check(QCheckBox):
+    """Checkbox with a real tick (QSS cannot draw one without an image file)."""
+
+    def sizeHint(self):
+        s = super().sizeHint()
+        return s.expandedTo(s.__class__(0, 24))
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        box = QRectF(1, (self.height() - 18) / 2, 18, 18)
+        on = self.isChecked()
+        p.setPen(QPen(QColor(T.accent if on or self.hasFocus() else T.faint), 2 if self.hasFocus() else 1.4))
+        p.setBrush(QColor(T.accent) if on else QColor(T.surface))
+        p.drawRoundedRect(box, 5, 5)
+        if on:
+            p.setPen(QPen(QColor(T.accent_text), 2.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawPolyline(self._tick(box))
+        p.setPen(QColor(T.text))
+        p.drawText(self.rect().adjusted(28, 0, 0, 0), Qt.AlignVCenter | Qt.AlignLeft, self.text())
+
+    @staticmethod
+    def _tick(box: QRectF):
+        x, y, w, h = box.x(), box.y(), box.width(), box.height()
+        return [QPointF(x + w * 0.27, y + h * 0.53), QPointF(x + w * 0.44, y + h * 0.70), QPointF(x + w * 0.74, y + h * 0.34)]
+
+
+class RowDelegate(QStyledItemDelegate):
+    """Paints a download row: name over site, state, one bar segment per chunk, speed."""
+    mono = QFont("Consolas")
+    mono.setPixelSize(13)
+
+    def sizeHint(self, option, index):
+        s = super().sizeHint(option, index)
+        s.setHeight(54)
+        return s
+
     def paint(self, p: QPainter, opt, index):
         r = index.data(Qt.UserRole)
+        rect = opt.rect
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
         if opt.state & QStyle.State_Selected:
-            p.fillRect(opt.rect, QColor(T.surface2))
+            p.fillRect(rect, QColor(T.surface2))
+        elif opt.state & QStyle.State_MouseOver:
+            p.fillRect(rect, QColor(255, 255, 255, 9))
+        p.setPen(QColor(T.line))
+        p.drawLine(rect.bottomLeft(), rect.bottomRight())
+        c = index.column()
+        if c == 0:
+            self._name(p, opt, r)
+        elif c == 1:
+            self._state(p, opt, r, index)
+        elif c == 2:
+            self._bar(p, rect, r)
+        elif r["speed"]:
+            p.setFont(self.mono)
+            p.setPen(QColor(T.text))
+            p.drawText(rect.adjusted(12, 0, -8, 0), Qt.AlignVCenter | Qt.AlignLeft, r["speed"])
+        p.restore()
+
+    def _name(self, p, opt, r) -> None:
+        rect = opt.rect.adjusted(12, 0, -12, 0)
+        f = QFont(opt.font)
+        f.setPixelSize(13)
+        p.setFont(f)
+        p.setPen(QColor(T.text))
+        top = rect.adjusted(0, 9, 0, -(rect.height() // 2))
+        p.drawText(top, Qt.AlignBottom | Qt.AlignLeft,
+                   p.fontMetrics().elidedText(r["title"], Qt.ElideRight, rect.width()))
+        f.setPixelSize(12)
+        p.setFont(f)
+        p.setPen(QColor(T.faint))
+        bottom = rect.adjusted(0, rect.height() // 2 + 1, 0, -6)
+        p.drawText(bottom, Qt.AlignTop | Qt.AlignLeft, p.fontMetrics().elidedText(r["site"], Qt.ElideRight, rect.width()))
+
+    def _state(self, p, opt, r, index) -> None:
+        col = QColor(COLOR[r["status"]])
+        rect = opt.rect.adjusted(12, 0, -8, 0)
+        p.setPen(Qt.NoPen)
+        p.setBrush(col)
+        p.drawEllipse(rect.x(), rect.center().y() - 3, 7, 7)
+        p.setPen(QColor(T.text if r["status"] == st.RUNNING else col if r["status"] != st.PENDING else T.muted))
+        text = index.data(Qt.DisplayRole)
+        p.drawText(rect.adjusted(15, 0, 0, 0), Qt.AlignVCenter | Qt.AlignLeft,
+                   p.fontMetrics().elidedText(text, Qt.ElideRight, rect.width() - 15))
+
+    def _bar(self, p, rect, r) -> None:
+        if r["status"] not in (st.RUNNING, st.DONE) and not r["pct"]:
+            return
+        pct_w = 44
+        box = rect.adjusted(12, rect.height() // 2 - 4, -(pct_w + 12), -(rect.height() // 2 - 4))
+        p.setPen(Qt.NoPen)
         parts = r.get("parts")
         if parts and len(parts) > 1 and r["status"] == st.RUNNING:  # one segment per connection, like IDM
-            box = opt.rect.adjusted(8, opt.rect.height() // 2 - 5, -8, -(opt.rect.height() // 2 - 5))
-            n = len(parts)
-            seg = box.width() / n
-            p.setPen(Qt.NoPen)
+            seg = box.width() / len(parts)
             for i, f in enumerate(parts):
                 x = int(box.x() + i * seg)
-                w = max(int(seg) - 1, 1)
+                w = max(int(seg) - 2, 2)
                 p.setBrush(QColor(T.line))
-                p.drawRect(x, box.y(), w, box.height())
+                p.drawRoundedRect(x, box.y(), w, box.height(), 1.5, 1.5)
                 if f > 0:
-                    p.setBrush(QColor(T.accent))
-                    p.drawRect(x, box.y(), max(int(w * min(f, 1)), 1), box.height())
-        elif r["status"] in (st.RUNNING, st.DONE) or r["pct"]:
-            p.setRenderHint(QPainter.Antialiasing)
-            box = opt.rect.adjusted(8, opt.rect.height() // 2 - 3, -8, -(opt.rect.height() // 2 - 3))
-            p.setPen(Qt.NoPen)
+                    p.setBrush(QColor(T.run))
+                    p.drawRoundedRect(x, box.y(), max(int(w * min(f, 1)), 2), box.height(), 1.5, 1.5)
+        else:
+            mid = box.adjusted(0, 1, 0, -1)
             p.setBrush(QColor(T.line))
-            p.drawRoundedRect(box, 3, 3)
-            w = int(box.width() * min(r["pct"], 100) / 100)
+            p.drawRoundedRect(mid, 3, 3)
+            w = int(mid.width() * min(r["pct"], 100) / 100)
             if w > 0:
-                p.setBrush(QColor(T.accent))
-                p.drawRoundedRect(box.x(), box.y(), w, box.height(), 3, 3)
+                p.setBrush(QColor(T.accent if r["status"] == st.DONE else T.run))
+                p.drawRoundedRect(mid.x(), mid.y(), w, mid.height(), 3, 3)
+        p.setFont(self.mono)
+        p.setPen(QColor(T.text if r["status"] == st.RUNNING else T.muted))
+        p.drawText(rect.adjusted(0, 0, -12, 0), Qt.AlignVCenter | Qt.AlignRight, f"{min(r['pct'], 100):.0f}%")
+
+
+class Note(QLabel):
+    """Word-wrapped label that sizes its own height from its width. Plain wrapped labels get squashed
+    inside scroll areas and next to other widgets, because Qt asks for their height before it knows the width."""
+
+    def __init__(self, text: str):
+        super().__init__(text)
+        self.setWordWrap(True)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+
+    def _fit(self) -> None:
+        if self.width() > 20:
+            h = self.heightForWidth(self.width())
+            if h > 0 and h != self.minimumHeight():
+                self.setMinimumHeight(h)
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        self._fit()
+
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self._fit()
 
 
 def label(text: str, name: str = "", wrap: bool = False) -> QLabel:
-    w = QLabel(text)
+    w = Note(text) if wrap else QLabel(text)
     if name:
         w.setObjectName(name)
-    w.setWordWrap(wrap)
     return w
 
 
-def rule() -> QFrame:
+def rule(vertical: bool = False) -> QFrame:
     f = QFrame()
-    f.setObjectName("rule")
+    f.setObjectName("vrule" if vertical else "rule")
     return f
+
+
+def button(text: str, icon_name: str = "", kind: str = "", tip: str = "") -> QPushButton:
+    b = QPushButton(text)
+    if kind:
+        b.setObjectName(kind)
+    if icon_name:
+        b.setIcon(icon(icon_name, T.accent_text if kind == "primary" else T.muted if kind == "ghost" else T.text))
+    if tip:
+        b.setToolTip(tip)
+    b.setCursor(Qt.PointingHandCursor)
+    return b
 
 
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"MarkGrab {__version__}")
-        self.resize(1260, 800)
-        self.setMinimumSize(1020, 660)
+        self.resize(1320, 820)
+        self.setMinimumSize(1080, 680)
         self.settings = QSettings("MarkGrab", "MarkGrab")
         self.db = st.State()
         self.bridge = Bridge()
@@ -258,237 +522,398 @@ class Window(QMainWindow):
         if left:
             self.status.setText(f"{left:,} links from your last session are ready. Press Start to continue.")
 
-    # ---- layout --------------------------------------------------------------------------
+    # ---- shell ---------------------------------------------------------------------------
     def _build(self) -> None:
         root = QWidget(objectName="root")
         self.setCentralWidget(root)
         outer = QHBoxLayout(root)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
-        outer.addWidget(self._build_side())
-        outer.addWidget(self._build_main(), 1)
+        outer.addWidget(self._build_rail())
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self._build_downloads())
+        self.pages.addWidget(self._build_sources())
+        self.pages.addWidget(self._build_settings())
+        outer.addWidget(self.pages, 1)
+        self._load_settings()
+        self.tab_btns["Unfinished"].setChecked(True)
+        root.setFocusPolicy(Qt.ClickFocus)  # start with no focus ring on the first nav item
+        root.setFocus()
 
-    def _build_side(self) -> QWidget:
-        side = QWidget(objectName="side")
-        sl = QVBoxLayout(side)
-        sl.setContentsMargins(20, 20, 20, 20)
-        sl.setSpacing(10)
-        sl.addWidget(label("MarkGrab", "h1"))
-        sl.addWidget(label("Download the videos from your bookmarks.", "muted", True))
-        sl.addSpacing(6)
+    def _build_rail(self) -> QWidget:
+        rail = QWidget(objectName="rail")
+        rail.setFixedWidth(236)
+        lay = QVBoxLayout(rail)
+        lay.setContentsMargins(14, 20, 14, 16)
+        lay.setSpacing(2)
+        brand = QHBoxLayout()
+        mark = QLabel()
+        mark.setPixmap(pixmap("download", T.accent, 24))
+        brand.addWidget(mark)
+        brand.addWidget(label("MarkGrab", "brand"))
+        brand.addStretch()
+        brand.setContentsMargins(8, 0, 0, 0)
+        lay.addLayout(brand)
+        lay.addSpacing(22)
+        group = QButtonGroup(self)
+        self.tab_btns: dict[str, NavItem] = {}
+        for name, mode, ic in NAV:
+            b = NavItem(name, ic)
+            b.clicked.connect(lambda _=False, m=mode: self._show_downloads(m))
+            group.addButton(b)
+            lay.addWidget(b)
+            self.tab_btns[mode] = b
+        lay.addSpacing(14)
+        lay.addWidget(rule())
+        lay.addSpacing(14)
+        for name, key, ic, page in (("Sources", "Sources", "bookmark", 1), ("Settings", "Settings", "sliders", 2)):
+            b = NavItem(name, ic)
+            b.clicked.connect(lambda _=False, i=page: self.pages.setCurrentIndex(i))
+            group.addButton(b)
+            lay.addWidget(b)
+            self.tab_btns[key] = b
+        lay.addStretch()
+        lay.addWidget(label("Saves mp4, 720p or lower.", "small", True))
+        lay.addWidget(label(f"Version {__version__}", "small"))
+        return rail
 
-        sl.addWidget(label("Browsers", "h2"))
-        self.tree = QTreeWidget()
-        self.tree.setHeaderHidden(True)
-        self.tree.setMinimumHeight(140)
-        remembered = self.settings.value("checked", None)
-        by_browser: dict[str, QTreeWidgetItem] = {}
-        for s in self.sources:
-            top = by_browser.get(s.browser)
-            if top is None:
-                top = QTreeWidgetItem([s.browser])
-                top.setFlags(top.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsAutoTristate)
-                self.tree.addTopLevelItem(top)
-                top.setExpanded(True)
-                by_browser[s.browser] = top
-            item = QTreeWidgetItem([s.profile])
-            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            on = remembered is None or s.path in (remembered or [])
-            item.setCheckState(0, Qt.Checked if on else Qt.Unchecked)
-            item.setData(0, Qt.UserRole, s)
-            top.addChild(item)
-        sl.addWidget(self.tree)
-        if not self.sources:
-            sl.addWidget(label("No browser profiles found. Add an exported bookmarks .html file.", "muted", True))
-        self.files: list[bookmarks.Source] = []
-        row = QHBoxLayout()
-        add = QPushButton("Add file")
-        add.setToolTip("Add an exported bookmarks .html file")
-        add.clicked.connect(self._add_file)
-        self.scan_btn = QPushButton("Scan bookmarks")
-        self.scan_btn.setObjectName("primary")
-        self.scan_btn.clicked.connect(self._scan)
-        row.addWidget(add)
-        row.addWidget(self.scan_btn, 1)
-        sl.addLayout(row)
-
-        sl.addSpacing(6)
-        sl.addWidget(rule())
-        sl.addSpacing(2)
-        sl.addWidget(label("Save to", "h2"))
-        self.out = QLineEdit(self.settings.value("out", os.path.join(os.path.expanduser("~"), "Videos", "MarkGrab")))
-        pick = QPushButton("Browse")
-        pick.clicked.connect(self._pick_out)
-        r2 = QHBoxLayout()
-        r2.addWidget(self.out, 1)
-        r2.addWidget(pick)
-        sl.addLayout(r2)
-
-        sl.addSpacing(6)
-        sl.addWidget(rule())
-        sl.addSpacing(2)
-        sl.addWidget(label("Settings", "h2"))
-        sl.addWidget(label("Speed preset"))
-        self.preset = QComboBox()
-        for name, _files, _chunks in PRESETS:
-            self.preset.addItem(name)
-        self.preset.addItem("Custom")
-        self.preset.setToolTip("Downloads at once = different links at the same time. Chunks per file = "
-                               "connections used for one file. Lower both if your network gets saturated.")
-        sl.addWidget(self.preset)
-        sl.addWidget(label("Downloads at once (different links)", "muted"))
-        self.par = QSlider(Qt.Horizontal)
-        self.par.setRange(1, MAX_WORKERS)
-        self.par_box = QSpinBox()
-        self.par_box.setRange(1, MAX_WORKERS)
-        row = QHBoxLayout()
-        row.addWidget(self.par, 1)
-        row.addWidget(self.par_box)
-        sl.addLayout(row)
-        sl.addWidget(label("Chunks per file (parallel parts)", "muted"))
-        self.chunk_box = QSpinBox()
-        self.chunk_box.setRange(1, MAX_CHUNKS)
-        sl.addWidget(self.chunk_box)
-        self.par.valueChanged.connect(self.par_box.setValue)
-        self.par_box.valueChanged.connect(self.par.setValue)
-        self.par_box.valueChanged.connect(self._sync_preset)
-        self.chunk_box.valueChanged.connect(self._sync_preset)
-        self.preset.activated.connect(self._pick_preset)
-        self.par.setValue(int(self.settings.value("workers", MAX_WORKERS)))
-        self.chunk_box.setValue(int(self.settings.value("chunks", MAX_CHUNKS)))
-        self._sync_preset()
-        self.deep = QCheckBox("Deep detection")
-        self.deep.setChecked(self.settings.value("deep", "true") == "true")
-        self.deep.setToolTip("When a page shows no video, open it in a hidden browser, press play and watch the network.")
-        sl.addWidget(self.deep)
-        sl.addWidget(label("Cookies for logged-in videos", "muted"))
-        self.cookies = QComboBox()
-        self.cookies.addItems(["Off", "Firefox", "Chrome", "Edge", "Opera"])
-        self.cookies.setCurrentText(self.settings.value("cookies", "Off"))
-        sl.addWidget(self.cookies)
-        sl.addWidget(label("Proxy, if your network blocks sites", "muted"))
-        self.proxy_edit = QLineEdit(self.settings.value("proxy", ""))
-        self.proxy_edit.setPlaceholderText("socks5://127.0.0.1:1080 (optional)")
-        sl.addWidget(self.proxy_edit)
-        sl.addStretch()
-        sl.addWidget(label("Videos are saved as mp4, 720p or lower.", "muted", True))
-        scroll = QScrollArea()  # the settings are taller than a small window: scroll instead of squashing
-        scroll.setWidget(side)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setFixedWidth(356)
-        scroll.setStyleSheet(f"QScrollArea {{ background: {T.surface}; border-right: 1px solid {T.line}; }}")
-        return scroll
-
-    def _build_main(self) -> QWidget:
-        main = QWidget()
-        ml = QVBoxLayout(main)
-        ml.setContentsMargins(24, 20, 24, 16)
-        ml.setSpacing(12)
-
-        top = QHBoxLayout()
-        self.status = label("Choose your browsers, then press Scan bookmarks.", "muted", True)
-        top.addWidget(self.status, 1)
-        self.retry_btn = QPushButton("Retry problems")
-        self.retry_btn.clicked.connect(self._retry)
-        self.open_btn = QPushButton("Open folder")
-        self.open_btn.clicked.connect(self._open_folder)
-        self.pause_btn = QPushButton("Pause")
-        self.pause_btn.clicked.connect(self._pause)
-        self.pause_btn.hide()
-        self.start_btn = QPushButton("Start")
-        self.start_btn.setObjectName("primary")
-        self.start_btn.setMinimumWidth(200)
-        self.start_btn.clicked.connect(self._start)
-        self.pause_btn.setMinimumWidth(200)
-        for b in (self.retry_btn, self.open_btn, self.pause_btn, self.start_btn):
-            top.addWidget(b)
-        ml.addLayout(top)
-
-        self.banner = label("", "banner", True)
-        self.banner.hide()
-        ml.addWidget(self.banner)
-
-        prog = QHBoxLayout()
+    # ---- downloads page --------------------------------------------------------------------
+    def _build_downloads(self) -> QWidget:
+        page = QWidget(objectName="page")
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
         self.bar = QProgressBar()
         self.bar.setTextVisible(False)
-        self.bar_label = label("", "muted")
-        prog.addWidget(self.bar, 1)
-        prog.addWidget(self.bar_label)
-        ml.addLayout(prog)
+        v.addWidget(self.bar)
+        body = QVBoxLayout()
+        body.setContentsMargins(28, 22, 28, 18)
+        body.setSpacing(12)
+        v.addLayout(body, 1)
 
-        tabs = QHBoxLayout()
-        tabs.setSpacing(4)
-        self.tab_btns: dict[str, QPushButton] = {}
-        grp = QButtonGroup(self)
-        for name, mode in TABS:
-            b = QPushButton(name)
-            b.setObjectName("tab")
-            b.setCheckable(True)
-            b.clicked.connect(lambda _=False, m=mode: self._set_filter(m))
-            grp.addButton(b)
-            tabs.addWidget(b)
-            self.tab_btns[mode] = b
-        self.tab_btns["Unfinished"].setChecked(True)
-        tabs.addStretch()
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        self.title = label("Queue", "h1")
+        head.addWidget(self.title, 1)
+        self.retry_btn = button("Retry problems", "retry", "ghost", "Put every failed link back in the queue")
+        self.retry_btn.clicked.connect(self._retry)
+        self.open_btn = button("Open folder", "folder", "ghost", "Open the folder your videos are saved in")
+        self.open_btn.clicked.connect(self._open_folder)
+        self.pause_btn = button("Pause", "pause")
+        self.pause_btn.setMinimumWidth(190)
+        self.pause_btn.clicked.connect(self._pause)
+        self.pause_btn.hide()
+        self.start_btn = button("Start", "play", "primary")
+        self.start_btn.setMinimumWidth(190)
+        self.start_btn.clicked.connect(self._start)
+        for w in (self.retry_btn, self.open_btn, self.pause_btn, self.start_btn):
+            head.addWidget(w)
+        body.addLayout(head)
+        self.status = label("Choose your browsers under Sources, then scan.", "muted", True)
+        body.addWidget(self.status)
+
+        # live readouts: plain figures with a caption, no tiles
+        stats = QHBoxLayout()
+        stats.setSpacing(0)
+        self.s_speed, self.s_conn, self.s_done, self.s_eta = (label("0.0 MB/s", "value"), label("0", "value"),
+                                                              label("0 of 0", "value"), label("none", "value"))
+        for i, (cap, w) in enumerate((("Speed", self.s_speed), ("Connections", self.s_conn),
+                                      ("Finished", self.s_done), ("Time left", self.s_eta))):
+            col = QVBoxLayout()
+            col.setSpacing(2)
+            col.addWidget(label(cap, "cap"))
+            col.addWidget(w)
+            if i:
+                stats.addSpacing(22)
+                stats.addWidget(rule(True))
+                stats.addSpacing(22)
+            stats.addLayout(col)
+        stats.addStretch()
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search links")
         self.search.setClearButtonEnabled(True)
         self.search.setFixedWidth(240)
+        self.search.addAction(icon("search", T.faint, 16), QLineEdit.LeadingPosition)
         self.search.textChanged.connect(self._set_search)
-        tabs.addWidget(self.search)
-        ml.addLayout(tabs)
+        stats.addWidget(self.search, 0, Qt.AlignBottom)
+        body.addLayout(stats)
+
+        self.banner = label("", "banner", True)
+        self.banner.hide()
+        body.addWidget(self.banner)
 
         self.model, self.proxy = JobModel(), FilterProxy()
         self.model.parts = self.mgr.parts
         self.proxy.setSourceModel(self.model)
         self.table = QTableView()
         self.table.setModel(self.proxy)
-        self.table.setItemDelegateForColumn(3, BarDelegate(self.table))
-        self.table.setAlternatingRowColors(True)
+        self.table.setItemDelegate(RowDelegate(self.table))
+        self.table.setMouseTracking(True)
+        self.table.viewport().setAttribute(Qt.WA_Hover)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(34)
+        self.table.verticalHeader().setDefaultSectionSize(54)
         self.table.setShowGrid(False)
         self.table.setWordWrap(False)
-        self.table.setTextElideMode(Qt.ElideRight)
         h = self.table.horizontalHeader()
         h.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        h.setHighlightSections(False)
         h.setSectionResizeMode(0, QHeaderView.Stretch)
-        for c in (1, 2, 3):
+        for c, w in ((1, 160), (2, 260), (3, 110)):
             h.setSectionResizeMode(c, QHeaderView.Interactive)
-        self.table.setColumnWidth(1, 170)
-        self.table.setColumnWidth(2, 150)
-        self.table.setColumnWidth(3, 200)
+            self.table.setColumnWidth(c, w)
+        h.setStretchLastSection(False)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._menu)
         self.table.doubleClicked.connect(self._open_row)
         self.table.selectionModel().selectionChanged.connect(lambda *_: self._show_detail())
 
+        empty = QWidget()
+        el = QVBoxLayout(empty)
+        el.setAlignment(Qt.AlignCenter)
+        el.setSpacing(8)
+        mark = QLabel()
+        mark.setPixmap(pixmap("download", T.faint, 40))
+        mark.setAlignment(Qt.AlignCenter)
+        self.empty_title = label("Nothing here yet", "emptyTitle")
+        self.empty_title.setAlignment(Qt.AlignCenter)
         self.empty = label("", "empty", True)
         self.empty.setAlignment(Qt.AlignCenter)
+        self.empty.setMaximumWidth(480)
+        self.empty_btn = button("Choose sources", "bookmark", "primary")
+        self.empty_btn.clicked.connect(lambda: self.tab_btns["Sources"].click())
+        for w in (mark, self.empty_title, self.empty):
+            el.addWidget(w, 0, Qt.AlignHCenter)
+        el.addSpacing(8)
+        el.addWidget(self.empty_btn, 0, Qt.AlignHCenter)
         self.stack = QStackedWidget()
         self.stack.addWidget(self.table)
-        self.stack.addWidget(self.empty)
-        ml.addWidget(self.stack, 1)
+        self.stack.addWidget(empty)
+        body.addWidget(self.stack, 1)
 
         self.detail = label("Select a link to see its address and any error.", "detail", True)
         self.detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        ml.addWidget(self.detail)
-        return main
+        self.detail.setMinimumHeight(34)
+        body.addWidget(self.detail)
+        return page
+
+    # ---- sources page -----------------------------------------------------------------------
+    def _build_sources(self) -> QWidget:
+        page = QWidget(objectName="page")
+        v = QVBoxLayout(page)
+        v.setContentsMargins(40, 32, 40, 28)
+        v.setSpacing(14)
+        v.addWidget(label("Sources", "h1"))
+        v.addWidget(label("Tick the browser profiles to read bookmarks from. Duplicate links are removed and videos "
+                          "you already have are skipped.", "muted", True))
+        cols = QHBoxLayout()
+        cols.setSpacing(28)
+        left = QVBoxLayout()
+        left.setSpacing(10)
+        pick_row = QHBoxLayout()
+        pick_row.setSpacing(4)
+        pick_row.addWidget(label("Browser profiles", "h2"), 1)
+        for text, on in (("Select all", True), ("Select none", False)):
+            bt = button(text, "", "ghost")
+            bt.clicked.connect(lambda _=False, v=on: self._set_all(v))
+            pick_row.addWidget(bt)
+        left.addLayout(pick_row)
+        panel = QFrame(objectName="panel")
+        pl = QVBoxLayout(panel)
+        pl.setContentsMargins(0, 0, 0, 0)
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setFrameShape(QFrame.NoFrame)
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        inner = QWidget()
+        il = QVBoxLayout(inner)
+        il.setContentsMargins(18, 14, 18, 14)
+        il.setSpacing(6)
+        remembered = self.settings.value("checked", None)
+        self.src_checks: list[tuple[Check, bookmarks.Source]] = []
+        last = None
+        for s_ in self.sources:
+            if s_.browser != last:
+                if last is not None:
+                    il.addSpacing(10)
+                il.addWidget(label(s_.browser, "muted"))
+                last = s_.browser
+            c = Check(s_.profile)
+            c.setChecked(remembered is None or s_.path in (remembered or []))
+            c.setCursor(Qt.PointingHandCursor)
+            il.addWidget(c)
+            self.src_checks.append((c, s_))
+        il.addStretch()
+        sc.setWidget(inner)
+        pl.addWidget(sc)
+        left.addWidget(panel, 1)
+        self.files: list[bookmarks.Source] = []
+        row = QHBoxLayout()
+        add = button("Add bookmarks file", "file-plus", tip="Add an exported bookmarks .html file")
+        add.clicked.connect(self._add_file)
+        self.scan_btn = button("Scan bookmarks", "search", "primary")
+        self.scan_btn.setMinimumWidth(190)
+        self.scan_btn.clicked.connect(self._scan)
+        row.addWidget(add)
+        row.addStretch()
+        row.addWidget(self.scan_btn)
+        left.addLayout(row)
+        cols.addLayout(left, 3)
+
+        right = QVBoxLayout()
+        right.setSpacing(0)
+        right.addWidget(label("Last scan", "h2"))
+        right.addSpacing(10)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(24)
+        grid.setVerticalSpacing(12)
+        self.scan_vals = {}
+        for i, (key, cap) in enumerate((("found", "Bookmarks read"), ("dupes", "Duplicates removed"),
+                                        ("done", "Already downloaded"), ("new", "New links added"))):
+            grid.addWidget(label(cap, "muted"), i, 0)
+            self.scan_vals[key] = label("none yet", "value")
+            grid.addWidget(self.scan_vals[key], i, 1, Qt.AlignRight)
+        right.addLayout(grid)
+        right.addSpacing(14)
+        self.scan_errors = label("", "small", True)
+        right.addWidget(self.scan_errors)
+        right.addStretch()
+        cols.addLayout(right, 2)
+        v.addLayout(cols, 1)
+        return page
+
+    # ---- settings page ----------------------------------------------------------------------
+    def _section(self, lay: QVBoxLayout, title: str, hint: str = "") -> None:
+        lay.addSpacing(10)
+        lay.addWidget(rule())
+        lay.addSpacing(14)
+        lay.addWidget(label(title, "h2"))
+        if hint:
+            lay.addWidget(label(hint, "muted", True))
+        lay.addSpacing(4)
+
+    def _build_settings(self) -> QWidget:
+        page = QWidget(objectName="page")
+        pv = QVBoxLayout(page)
+        pv.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        inner = QWidget(objectName="page")
+        v = QVBoxLayout(inner)
+        v.setContentsMargins(40, 32, 40, 32)
+        v.setSpacing(8)
+        wrap = QWidget()
+        wrap.setMaximumWidth(620)
+        col = QVBoxLayout(wrap)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(8)
+        v.addWidget(wrap)
+        v.addStretch()
+        scroll.setWidget(inner)
+        pv.addWidget(scroll)
+
+        col.addWidget(label("Settings", "h1"))
+
+        self._section(col, "Speed", "Downloads at once are different links running together. Chunks per file are the "
+                                    "parallel connections one file uses. Lower both if your network gets saturated.")
+        seg = QHBoxLayout()
+        seg.setSpacing(8)
+        self.preset_btns: list[QPushButton] = []
+        for i, (name, files, chunks) in enumerate(PRESETS):
+            b = button(name, "", "seg", f"{files} downloads at once, {chunks} chunks each")
+            b.setCheckable(True)
+            b.clicked.connect(lambda _=False, k=i: self._pick_preset(k))
+            seg.addWidget(b)
+            self.preset_btns.append(b)
+        seg.addStretch()
+        col.addLayout(seg)
+        col.addSpacing(6)
+        self.par = QSlider(Qt.Horizontal)
+        self.par.setRange(1, MAX_WORKERS)
+        self.par_box = QSpinBox()
+        self.par_box.setRange(1, MAX_WORKERS)
+        self.chunk = QSlider(Qt.Horizontal)
+        self.chunk.setRange(1, MAX_CHUNKS)
+        self.chunk_box = QSpinBox()
+        self.chunk_box.setRange(1, MAX_CHUNKS)
+        for text, sl, box in (("Downloads at once", self.par, self.par_box), ("Chunks per file", self.chunk, self.chunk_box)):
+            col.addWidget(label(text))
+            r = QHBoxLayout()
+            r.setSpacing(14)
+            box.setFixedWidth(72)
+            r.addWidget(sl, 1)
+            r.addWidget(box)
+            col.addLayout(r)
+        self.conn_hint = label("", "small", True)
+        col.addWidget(self.conn_hint)
+        for a, b_ in ((self.par, self.par_box), (self.chunk, self.chunk_box)):
+            a.valueChanged.connect(b_.setValue)
+            b_.valueChanged.connect(a.setValue)
+            b_.valueChanged.connect(self._sync_preset)
+
+        self._section(col, "Detection", "When a page shows no video, MarkGrab can open it in a hidden browser, press "
+                                        "play and watch the network.")
+        self.deep = Check("Deep detection")
+        col.addWidget(self.deep)
+        col.addSpacing(6)
+        col.addWidget(label("Use cookies from a browser, for videos behind a login"))
+        self.cookies = QComboBox()
+        self.cookies.addItems(["Off", "Firefox", "Chrome", "Edge", "Opera"])
+        col.addWidget(self.cookies)
+
+        self._section(col, "Network", "Set a proxy if your network blocks the sites in your bookmarks.")
+        self.proxy_edit = QLineEdit()
+        self.proxy_edit.setPlaceholderText("socks5://127.0.0.1:1080 (optional)")
+        col.addWidget(self.proxy_edit)
+
+        self._section(col, "Save videos to")
+        r2 = QHBoxLayout()
+        r2.setSpacing(8)
+        self.out = QLineEdit()
+        pick = button("Browse", "folder")
+        pick.clicked.connect(self._pick_out)
+        r2.addWidget(self.out, 1)
+        r2.addWidget(pick)
+        col.addLayout(r2)
+        return page
+
+    def _load_settings(self) -> None:
+        self.out.setText(self.settings.value("out", os.path.join(os.path.expanduser("~"), "Videos", "MarkGrab")))
+        self.par.setValue(int(self.settings.value("workers", MAX_WORKERS)))
+        self.chunk.setValue(int(self.settings.value("chunks", MAX_CHUNKS)))
+        self.deep.setChecked(self.settings.value("deep", "true") == "true")
+        self.cookies.setCurrentText(self.settings.value("cookies", "Off"))
+        self.proxy_edit.setText(self.settings.value("proxy", ""))
+        self._sync_preset()
+
+    # ---- navigation -----------------------------------------------------------------------
+    def _show_downloads(self, mode: str) -> None:
+        self.pages.setCurrentIndex(0)
+        self._set_filter(mode)
+
+    def _set_filter(self, mode: str) -> None:
+        self.proxy.mode = mode
+        self.proxy.invalidate()
+        self.title.setText(TITLE.get(mode, "Downloads"))
+        self._update_empty()
+
+    def _set_search(self, text: str) -> None:
+        self.proxy.needle = text.strip().lower()
+        self.proxy.invalidate()
+        self._update_empty()
 
     # ---- scan ------------------------------------------------------------------------------
     def _checked_sources(self) -> list[bookmarks.Source]:
-        out = []
-        for i in range(self.tree.topLevelItemCount()):
-            top = self.tree.topLevelItem(i)
-            for j in range(top.childCount()):
-                if top.child(j).checkState(0) == Qt.Checked:
-                    out.append(top.child(j).data(0, Qt.UserRole))
-        return out + self.files
+        return [src for c, src in self.src_checks if c.isChecked()] + self.files
+
+    def _set_all(self, on: bool) -> None:
+        for c, _src in self.src_checks:
+            c.setChecked(on)
 
     def _add_file(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(self, "Bookmarks file", "", "Bookmarks (*.html *.htm)")
@@ -496,17 +921,22 @@ class Window(QMainWindow):
             self.files.append(bookmarks.html_source(p))
         if paths:
             self.status.setText(f"Added {len(paths)} bookmarks file(s). Press Scan bookmarks.")
+            self.scan_errors.setText(f"Added {len(paths)} bookmarks file(s). Press Scan bookmarks.")
 
     def _pick_preset(self, i: int) -> None:
-        if i < len(PRESETS):
-            _n, files, chunks = PRESETS[i]
-            self.par.setValue(files)
-            self.chunk_box.setValue(chunks)
+        _n, files, chunks = PRESETS[i]
+        self.par.setValue(files)
+        self.chunk.setValue(chunks)
 
     def _sync_preset(self, *_) -> None:
         cur = (self.par_box.value(), self.chunk_box.value())
-        idx = next((i for i, (_n, f, c) in enumerate(PRESETS) if (f, c) == cur), len(PRESETS))
-        self.preset.setCurrentIndex(idx)
+        for b, (_n, f, c) in zip(self.preset_btns, PRESETS):
+            b.setChecked((f, c) == cur)
+        total = cur[0] * cur[1]
+        text = f"Up to {total:,} connections at once ({cur[0]} downloads x {cur[1]} chunks)."
+        if total > 128:
+            text += " That is a lot: some sites and routers will throttle or block you."
+        self.conn_hint.setText(text)
 
     def _pick_out(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "Save videos to", self.out.text())
@@ -516,10 +946,11 @@ class Window(QMainWindow):
     def _scan(self) -> None:
         sources = self._checked_sources()
         if not sources:
-            self.status.setText("Tick at least one browser profile first.")
+            self.scan_errors.setText("Tick at least one browser profile first.")
             return
         self.scan_btn.setEnabled(False)
-        self.status.setText("Reading bookmarks...")
+        self.scan_btn.setText("Reading bookmarks...")
+        self.scan_errors.setText("")
 
         def work():
             links, errors = [], []
@@ -539,13 +970,16 @@ class Window(QMainWindow):
 
     def _on_scanned(self, r: dict) -> None:
         self.scan_btn.setEnabled(True)
+        self.scan_btn.setText("Scan bookmarks")
+        for k, lbl in self.scan_vals.items():
+            lbl.setText(f"{r[k]:,}")
+        self.scan_errors.setText("Could not read: " + "; ".join(r["errors"]) if r["errors"] else "")
         self._reload()
-        msg = (f"{r['found']:,} bookmarks read. {r['dupes']:,} duplicates removed, {r['done']:,} already downloaded "
-               f"and skipped, {r['new']:,} new links added.")
-        if r["errors"]:
-            msg += "  Could not read: " + "; ".join(r["errors"])
-        self.status.setText(msg)
+        self.status.setText(f"{r['found']:,} bookmarks read. {r['dupes']:,} duplicates removed, {r['done']:,} already "
+                            f"downloaded and skipped, {r['new']:,} new links added.")
         self.settings.setValue("checked", [s.path for s in self._checked_sources()])
+        if r["new"] or self.counts.get(st.PENDING, 0):
+            self.tab_btns["Unfinished"].click()  # show the result where the work happens
 
     # ---- state -------------------------------------------------------------------------------
     def _reload(self) -> None:
@@ -554,21 +988,25 @@ class Window(QMainWindow):
         self._refresh()
 
     def _refresh(self) -> None:
-        """Counts, tabs, progress bar, banner, buttons. Cheap enough to run once a second."""
+        """Counts, readouts, progress, banner, buttons. Cheap enough to run once a second."""
         c = self.counts = self.db.counts()
         pend, run, done = c.get(st.PENDING, 0), c.get(st.RUNNING, 0), c.get(st.DONE, 0)
         bad = c.get(st.FAILED, 0) + c.get(st.NOMEDIA, 0)
         total = sum(c.values())
         n = {"Unfinished": pend + run + bad, "Downloading": run, "Finished": done, "Problems": bad, "All": total}
-        for (name, mode) in TABS:
-            self.tab_btns[mode].setText(f"{name}  {n[mode]:,}")
+        for mode, num in n.items():
+            self.tab_btns[mode].set_count(num)
         self.bar.setRange(0, max(total, 1))
         self.bar.setValue(done)
-        text = f"{done:,} of {total:,} finished" if total else ""
+        self.s_done.setText(f"{done:,} of {total:,}")
+        eta = "none"
         if self.mgr.running and done > self.done_at_start and pend + run:
             rate = (done - self.done_at_start) / max(time.monotonic() - self.t_run, 1)
-            text += f", {fmt_eta((pend + run) / rate)} left"
-        self.bar_label.setText(text)
+            eta = fmt_eta((pend + run) / rate)
+        self.s_eta.setText(eta)
+        speed, conns = self.model.totals()
+        self.s_speed.setText(f"{speed:.1f} MB/s")
+        self.s_conn.setText(f"{conns:,}")
         unreach = self.db.count_unreachable()
         if unreach:
             self.banner.setText(f"{unreach:,} links could not be opened because their sites are unreachable from this "
@@ -600,11 +1038,15 @@ class Window(QMainWindow):
             self.stack.setCurrentWidget(self.table)
             return
         if self.counts and sum(self.counts.values()):
-            self.empty.setText("Nothing in this view.")
+            self.empty_title.setText("Nothing in this view")
+            self.empty.setText("Try another list on the left, or clear the search.")
+            self.empty_btn.hide()
         else:
-            self.empty.setText("No links yet.\n\nTick the browsers on the left, press Scan bookmarks, "
-                               "then press Start.\nDuplicates are removed and finished links are skipped on resume.")
-        self.stack.setCurrentWidget(self.empty)
+            self.empty_title.setText("No links yet")
+            self.empty.setText("Tick your browsers under Sources and scan them, then press Start. Duplicates are "
+                               "removed and finished links are skipped on resume.")
+            self.empty_btn.show()
+        self.stack.setCurrentIndex(1)
 
     def _tick(self) -> None:
         if self.mgr.running:
@@ -618,7 +1060,7 @@ class Window(QMainWindow):
         except OSError as e:
             QMessageBox.warning(self, "MarkGrab", f"Cannot use that folder: {e}")
             return
-        self.cfg.out_dir, self.cfg.workers, self.cfg.chunks = out, self.par.value(), self.chunk_box.value()
+        self.cfg.out_dir, self.cfg.workers, self.cfg.chunks = out, self.par.value(), self.chunk.value()
         self.cfg.use_browser_sniff = self.deep.isChecked()
         self.cfg.cookies_browser = None if self.cookies.currentText() == "Off" else self.cookies.currentText().lower()
         self.cfg.proxy = self.proxy_edit.text().strip() or None
@@ -629,8 +1071,7 @@ class Window(QMainWindow):
             self.status.setText("Nothing is waiting. Scan your bookmarks first.")
             self._refresh()
             return
-        if self.tab_btns["Unfinished"].isChecked():
-            self.tab_btns["Downloading"].click()
+        self.tab_btns["Downloading"].click()
         self.status.setText(f"Downloading {n:,} links, {min(n, self.cfg.workers)} at a time.")
         self._refresh()
 
@@ -659,17 +1100,6 @@ class Window(QMainWindow):
         path = self.out.text().strip()
         os.makedirs(path, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-
-    # ---- filtering / detail ------------------------------------------------------------------
-    def _set_filter(self, mode: str) -> None:
-        self.proxy.mode = mode
-        self.proxy.invalidate()
-        self._update_empty()
-
-    def _set_search(self, text: str) -> None:
-        self.proxy.needle = text.strip().lower()
-        self.proxy.invalidate()
-        self._update_empty()
 
     def _show_detail(self) -> None:
         r = self._row(self.table.currentIndex())
@@ -717,10 +1147,18 @@ class Window(QMainWindow):
             m.addAction("Copy error", lambda: QGuiApplication.clipboard().setText(r["error"]))
         m.exec(self.table.viewport().mapToGlobal(pos))
 
+    def showEvent(self, e) -> None:
+        super().showEvent(e)
+        if sys.platform == "win32":  # dark title bar to match the window
+            try:
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(int(self.winId()), 20, ctypes.byref(ctypes.c_int(1)), 4)
+            except Exception:
+                pass
+
     def closeEvent(self, e) -> None:
         self.settings.setValue("out", self.out.text())
         self.settings.setValue("workers", self.par.value())
-        self.settings.setValue("chunks", self.chunk_box.value())
+        self.settings.setValue("chunks", self.chunk.value())
         self.settings.setValue("deep", "true" if self.deep.isChecked() else "false")
         self.settings.setValue("cookies", self.cookies.currentText())
         self.settings.setValue("proxy", self.proxy_edit.text().strip())

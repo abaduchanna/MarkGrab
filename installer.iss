@@ -1,5 +1,5 @@
 #define AppName "MarkGrab"
-#define AppVersion "1.1.0"
+#define AppVersion "1.2.0"
 
 [Setup]
 AppId={{B7C1E0A2-5D3F-4C8B-9A61-3D5E7F10A2C4}

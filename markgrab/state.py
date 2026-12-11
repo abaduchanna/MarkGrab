@@ -29,6 +29,7 @@ class State:
             "CREATE TABLE IF NOT EXISTS jobs(key TEXT PRIMARY KEY, url TEXT, title TEXT, source TEXT,"
             " status TEXT, path TEXT, error TEXT, attempts INTEGER DEFAULT 0, updated TEXT)"
         )
+        self._db.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status)")  # counts() runs every second
         self._db.execute("UPDATE jobs SET status=? WHERE status=?", (PENDING, RUNNING))  # crash recovery
         self._db.commit()
 
