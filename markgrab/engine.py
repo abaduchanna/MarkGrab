@@ -21,7 +21,9 @@ from urllib.parse import urlsplit
 import yt_dlp
 from yt_dlp.utils import DownloadCancelled
 
-from . import sniff
+from . import chunked, sniff
+
+chunked.install()  # plain http(s) files download as up to 32 parallel byte ranges
 
 NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
@@ -49,12 +51,51 @@ BREAKER = 3  # after this many unreachable links from one site, skip its other l
 def reset_breaker() -> None:
     with _host_lock:
         _host_fails.clear()
+    with _pre_lock:
+        _pre.clear()
+
+
+_pre: dict[str, tuple[bool, str]] = {}  # host -> (reachable, reason), one probe per host per run
+_pre_lock = threading.Lock()
+_pre_host_locks: dict[str, threading.Lock] = {}
+
+
+def _preflight(url: str) -> None:
+    """Open one TCP+TLS connection to the host (6 s). A blocked site fails here, once, instead of
+    every link spending 30+ seconds in retries. All links of the same host share the one probe."""
+    import socket
+    import ssl
+    s = urlsplit(url)
+    host = s.hostname or ""
+    if not host:
+        return
+    with _pre_lock:
+        hl = _pre_host_locks.setdefault(host, threading.Lock())
+    with hl:
+        with _pre_lock:
+            known = _pre.get(host)
+        if known is None:
+            ok, why = True, ""
+            try:
+                port = s.port or (443 if s.scheme == "https" else 80)
+                with socket.create_connection((host, port), timeout=6) as sock:
+                    if s.scheme == "https":
+                        ssl.create_default_context().wrap_socket(sock, server_hostname=host).close()
+            except ssl.SSLCertVerificationError:
+                pass  # reachable; yt-dlp/curl deal with certificates themselves
+            except (OSError, ssl.SSLError) as e:
+                ok, why = False, f"{type(e).__name__}: {e}"[:140]
+            with _pre_lock:
+                _pre[host] = known = (ok, why)
+    if not known[0]:
+        raise Unreachable(f"{host}: {known[1]}")
 
 
 @dataclass
 class Config:
     out_dir: str
-    workers: int = 32
+    workers: int = 32  # different links downloaded at the same time
+    chunks: int = 32  # parallel connections (byte ranges / fragments) per file
     max_height: int = 720
     cookies_browser: str | None = None  # "firefox" / "chrome" / "edge" / "opera": for logged-in videos
     proxy: str | None = None  # e.g. "http://127.0.0.1:8080" or "socks5://127.0.0.1:1080" (VPN/proxy app)
@@ -98,7 +139,9 @@ def _ydl(url: str, cfg: Config, cancel: threading.Event, progress: Progress, out
             else:
                 pct = 0.0
             speed = d.get("speed")
-            progress(min(pct, 99.0), f"{speed / 1e6:.1f} MB/s" if speed else "downloading")
+            text = f"{speed / 1e6:.1f} MB/s" if speed else "downloading"
+            parts = d.get("markgrab_parts")
+            progress(min(pct, 99.0), text, parts) if parts else progress(min(pct, 99.0), text)
         elif d.get("status") == "finished":
             progress(99.0, "finishing")
 
@@ -106,7 +149,8 @@ def _ydl(url: str, cfg: Config, cancel: threading.Event, progress: Progress, out
         "outtmpl": outtmpl, "format": _format(cfg.max_height), "merge_output_format": "mp4",
         "noplaylist": not playlist, "playlistend": cfg.max_playlist, "quiet": True, "no_warnings": True,
         "noprogress": True, "progress_hooks": [hook], "windowsfilenames": True, "retries": 5,
-        "fragment_retries": 10, "concurrent_fragment_downloads": 4, "continuedl": True,
+        "fragment_retries": 10, "concurrent_fragment_downloads": max(1, cfg.chunks),
+        "markgrab_chunks": cfg.chunks, "continuedl": True,
         "socket_timeout": 20, "extractor_retries": 2, "ignoreerrors": False, "paths": {"home": cfg.out_dir},
         "http_headers": {"User-Agent": sniff.UA, **({"Referer": referer} if referer else {})},
     }
@@ -186,6 +230,8 @@ def download(url: str, title: str, key: str, cfg: Config, cancel: threading.Even
             raise Unreachable(f"{host} is not reachable from this network (skipped after {BREAKER} failures). "
                               "Turn on your VPN or set a proxy in Settings, then Retry problems.")
     try:
+        if not cfg.proxy:  # with a proxy the proxy does the connecting; we cannot probe it from here
+            _preflight(url)
         paths = _tiers(url, title, key, cfg, cancel, progress)
     except Unreachable:
         with _host_lock:
@@ -222,7 +268,7 @@ def _tiers(url: str, title: str, key: str, cfg: Config, cancel: threading.Event,
                 return got
         if depth < 2:
             for emb in s.embeds[:4]:  # player iframes: let yt-dlp try them, then sniff them too
-                progress(1, "checking embedded player")
+                progress(1, "embedded player")
                 if (got := attempt(emb, page, own_name=False)):
                     return got
                 try:
@@ -251,7 +297,7 @@ def _tiers(url: str, title: str, key: str, cfg: Config, cancel: threading.Event,
     if unreachable and not page_fetched:  # the page itself can't be opened: a browser won't do better
         raise Unreachable("; ".join(errors[-2:]))
     if cfg.use_browser_sniff and sniff.browser_available() and not cancel.is_set():  # tier 3
-        progress(1, "playing page in browser")
+        progress(1, "browser check")
         b = sniff.browser_sniff(url, cancel=cancel, proxy=cfg.proxy)
         b.direct = [u for u in b.direct if u not in s.direct]
         if (got := try_sniffed(b, url, 0)):

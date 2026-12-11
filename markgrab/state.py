@@ -61,9 +61,15 @@ class State:
         self._run("UPDATE jobs SET status=?, path=?, error=?, attempts=attempts+?, updated=? WHERE key=?",
                   (status, path, error, bump, _now(), key))
 
-    def requeue(self, statuses: tuple[str, ...]) -> None:
+    def requeue(self, statuses: tuple[str, ...]) -> int:
         marks = ",".join("?" * len(statuses))
-        self._run(f"UPDATE jobs SET status='{PENDING}', error='' WHERE status IN ({marks})", statuses)
+        with self._lock:
+            cur = self._db.execute(f"UPDATE jobs SET status='{PENDING}', error='' WHERE status IN ({marks})", statuses)
+            self._db.commit()
+            return cur.rowcount
+
+    def count_unreachable(self) -> int:
+        return self._run("SELECT COUNT(*) FROM jobs WHERE status=? AND error LIKE 'Site unreachable%'", (FAILED,))[0][0]
 
     def rows(self, statuses: tuple[str, ...] | None = None) -> list[tuple]:
         sql = "SELECT key,url,title,source,status,path,error FROM jobs"
