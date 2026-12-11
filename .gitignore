@@ -1,0 +1,9 @@
+.venv/
+build/
+dist/
+build_cache/
+installer/
+.pytest_cache/
+__pycache__/
+*.pyc
+MarkGrab.spec

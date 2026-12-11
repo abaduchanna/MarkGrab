@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MarkGrab: download the videos from your bookmarks</title>
+<meta name="description" content="Windows app that reads your browser bookmarks, removes duplicates and saves every video as a 720p mp4.">
+<style>
+/* hallmark: custom (by request) | tokens match the app | no photos, no invented figures */
+:root {
+  --bg: #12151a; --surface: #1a1e25; --line: #2d3440;
+  --text: #e9edf2; --muted: #96a0b0;
+  --accent: #3ddc97; --on-accent: #08140e;
+  --font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --measure: 1040px; --gap: 32px; --radius: 10px;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body { overflow-x: clip; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 17px/1.55 var(--font); }
+a { color: inherit; }
+.wrap { max-width: var(--measure); margin: 0 auto; padding: 0 var(--gap); }
+nav { display: flex; justify-content: space-between; align-items: center; padding: 22px 0; }
+.mark { font-weight: 600; font-size: 20px; text-decoration: none; }
+nav a.link { color: var(--muted); text-decoration: none; padding: 6px 2px; }
+nav a.link:hover { color: var(--text); }
+.hero { padding: 64px 0 72px; }
+h1 { font-size: clamp(40px, 7vw, 76px); line-height: 1.05; font-weight: 600; margin: 0 0 20px; max-width: 14ch; overflow-wrap: break-word; min-width: 0; }
+.lead { font-size: 21px; color: var(--muted); margin: 0 0 32px; max-width: 34ch; }
+.actions { display: flex; flex-wrap: wrap; gap: 12px; }
+.btn { display: inline-block; padding: 13px 22px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--surface); text-decoration: none; font-weight: 500; }
+.btn:hover { border-color: var(--muted); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+.btn:focus-visible, a:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.note { color: var(--muted); font-size: 15px; margin-top: 14px; }
+section { border-top: 1px solid var(--line); padding: 56px 0; }
+h2 { font-size: 28px; font-weight: 600; margin: 0 0 28px; }
+.grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 28px var(--gap); }
+@media (min-width: 760px) { .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+h3 { font-size: 18px; font-weight: 600; margin: 0 0 6px; }
+.grid p, .two p { margin: 0; color: var(--muted); }
+.two { display: grid; gap: 28px var(--gap); grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 760px) { .two { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
+ol { margin: 0; padding-left: 22px; color: var(--muted); }
+ol li { margin-bottom: 8px; padding-left: 4px; }
+ol b { color: var(--text); font-weight: 600; }
+.block { color: var(--muted); margin: 0; max-width: 60ch; }
+footer { border-top: 1px solid var(--line); padding: 28px 0 48px; color: var(--muted); font-size: 15px; display: flex; flex-wrap: wrap; gap: 8px 24px; justify-content: space-between; }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } * { transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav>
+    <a class="mark" href="#">MarkGrab</a>
+    <a class="link" href="https://github.com/abaduchanna/MarkGrab">GitHub</a>
+  </nav>
+
+  <header class="hero">
+    <h1>Your bookmarks, downloaded.</h1>
+    <p class="lead">Scan any browser, drop duplicates, save every video as 720p mp4.</p>
+    <div class="actions">
+      <a class="btn primary" href="https://github.com/abaduchanna/MarkGrab/releases/latest/download/MarkGrab_Setup.exe">Download for Windows</a>
+      <a class="btn" href="https://github.com/abaduchanna/MarkGrab">View the source</a>
+    </div>
+    <p class="note">Installs for your user. No admin needed.</p>
+  </header>
+
+  <section>
+    <h2>What it does</h2>
+    <div class="grid">
+      <div><h3>Pick your browsers</h3><p>Chrome, Edge, Brave, Opera, Firefox and more, profile by profile.</p></div>
+      <div><h3>Duplicates removed</h3><p>The same page saved twice counts once, even with tracking junk in the link.</p></div>
+      <div><h3>32 at a time</h3><p>Download up to 32 links in parallel. Slow the slider down if you like.</p></div>
+      <div><h3>720p mp4, never more</h3><p>Bigger files are converted down, other formats become mp4.</p></div>
+      <div><h3>Resumes where it stopped</h3><p>Close the app any time. Finished links are not queued again.</p></div>
+      <div><h3>Says why it failed</h3><p>A blocked site shows as unreachable, not as a missing video.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>It keeps looking for the video</h2>
+    <div class="two">
+      <ol>
+        <li><b>Site extractors.</b> yt-dlp knows over 1800 sites.</li>
+        <li><b>The page itself.</b> Video tags, social meta tags, scripts and player iframes.</li>
+        <li><b>A hidden browser.</b> It opens the page, presses play and watches the network.</li>
+      </ol>
+      <p>Pages that hide their video behind JavaScript still get a third look. DRM-protected video is not supported.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Network blocks some sites?</h2>
+    <p class="block">Turn on a VPN, or put a proxy address in Settings, then press Retry problems. MarkGrab skips the rest of a site after three failures so one blocked site does not slow the queue.</p>
+  </section>
+
+  <footer>
+    <span>MIT licensed. Save only videos you have the right to keep.</span>
+    <a href="https://github.com/abaduchanna/MarkGrab">github.com/abaduchanna/MarkGrab</a>
+  </footer>
+</div>
+</body>
+</html>

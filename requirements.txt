@@ -1,0 +1,7 @@
+PySide6>=6.7
+yt-dlp
+curl_cffi
+playwright
+# build and test only
+pyinstaller
+pytest
