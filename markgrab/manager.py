@@ -25,7 +25,7 @@ class Manager:
         self._cancel = threading.Event()
         self._lock = threading.Lock()
         self._queue: collections.deque = collections.deque()
-        self._alive = 0
+        self._state = {"alive": 0, "active": set()}  # per run, so threads of a stopped run never touch the next run
         self.parts: dict[str, list[float]] = {}  # key -> fraction done of each chunk, for the UI
 
     # ---- queue building ----------------------------------------------------------------
@@ -36,7 +36,7 @@ class Manager:
     # ---- run control -------------------------------------------------------------------
     @property
     def running(self) -> bool:
-        return self._alive > 0
+        return self._state["alive"] > 0 and not self._cancel.is_set()
 
     def start(self) -> int:
         """Start (or resume). Only unfinished jobs are queued. Returns how many."""
@@ -46,44 +46,103 @@ class Manager:
         if not jobs:
             return 0
         self._cancel = threading.Event()
+        self._state = {"alive": 0, "active": set()}
         engine.reset_breaker()
         self._queue = collections.deque((k, u, t) for k, u, t, *_ in jobs)
-        workers = max(1, min(self.cfg.workers, MAX_WORKERS, len(jobs)))
+        n = max(1, min(self.cfg.workers, MAX_WORKERS, len(jobs)))
         with self._lock:
-            self._alive = workers
-        for i in range(workers):
-            threading.Thread(target=self._worker, args=(self._cancel,), name=f"mg-{i}", daemon=True).start()
+            self._state["alive"] = n
+        for _ in range(n):
+            self._spawn()
         return len(jobs)
 
+    def _spawn(self) -> None:
+        threading.Thread(target=self._worker, args=(self._cancel, self._state, self._queue), daemon=True).start()
+
+    def set_workers(self, n: int) -> None:
+        """Apply a new 'downloads at once' value to the run that is going now (more at once starts them now,
+        fewer lets the extra ones finish their current link and stop)."""
+        n = max(1, min(n, MAX_WORKERS))
+        with self._lock:
+            if not self.running:
+                return
+            add = min(n - self._state["alive"], len(self._queue))
+            if add > 0:
+                self._state["alive"] += add
+                for _ in range(add):
+                    self._spawn()
+
     def pause(self) -> None:
-        """Stop everything. Partial files stay on disk and continue on the next start()."""
-        self._cancel.set()  # running jobs stop at their next progress tick; unstarted ones stay pending
+        """Stop now. Running links go back to Queued at once; partial files stay and continue on the next start()."""
+        was_running = self.running
+        self._cancel.set()  # network reads stop at their next chunk; the UI does not wait for them
+        if not was_running:
+            return
+        with self._lock:
+            keys = list(self._state["active"])
+            self._state["active"].clear()
+            self._state["alive"] = 0
+        for k in keys:
+            self.parts.pop(k, None)
+            self.db.set(k, st.PENDING)
+            self.on_update(k, st.PENDING, 0, "paused", "")
+        if self.on_idle:
+            self.on_idle()
+
+    stop = pause
 
     def retry_failed(self) -> int:
-        return self.db.requeue((st.FAILED, st.NOMEDIA))
+        """Put failed links back in the queue. While a run is going they are picked up by it right away."""
+        rows = self.db.rows((st.FAILED, st.NOMEDIA))
+        n = self.db.requeue((st.FAILED, st.NOMEDIA))
+        for k, *_ in rows:
+            self.on_update(k, st.PENDING, 0, "", "")
+        if rows and self.running:
+            self.add_jobs([k for k, *_ in rows])
+        return n
+
+    def add_jobs(self, keys: list[str]) -> None:
+        """Hand links that are Queued in the database to the run that is going now."""
+        want = set(keys)
+        jobs = [(k, u, t) for k, u, t, *_ in self.db.rows((st.PENDING,)) if k in want]
+        with self._lock:
+            self._queue.extend(jobs)
+        self.set_workers(self.cfg.workers)
 
     # ---- worker --------------------------------------------------------------------------
-    def _worker(self, cancel: threading.Event) -> None:
+    def _worker(self, cancel: threading.Event, state: dict, queue: collections.deque) -> None:
+        retired = False
         try:
             while not cancel.is_set():
                 with self._lock:
-                    if not self._queue:
+                    if not queue:
                         return
-                    key, url, title = self._queue.popleft()
-                self._run(key, url, title, cancel)
+                    if state["alive"] > max(1, min(self.cfg.workers, MAX_WORKERS)):  # 'downloads at once' was lowered
+                        state["alive"] -= 1
+                        retired = True
+                        return
+                    key, url, title = queue.popleft()
+                self._run(key, url, title, cancel, state)
         finally:
             with self._lock:
-                self._alive -= 1
-                idle = self._alive <= 0
-            if idle and self.on_idle:
+                if not retired:
+                    state["alive"] -= 1
+                idle = state["alive"] <= 0
+            if idle and not cancel.is_set() and self.on_idle:  # a stopped run already told the UI
                 self.on_idle()
 
-    def _run(self, key: str, url: str, title: str, cancel: threading.Event) -> None:
+    def _run(self, key: str, url: str, title: str, cancel: threading.Event, state: dict) -> None:
+        with self._lock:
+            if cancel.is_set():  # paused between taking the link and starting it: it stays Queued
+                return
+            state["active"].add(key)
         self.db.set(key, st.RUNNING)
         self.on_update(key, st.RUNNING, 0, "starting", "")
         last = [0.0]
 
         def progress(pct: float, text: str, parts: list[float] | None = None) -> None:
+            if cancel.is_set():
+                return
             if parts:
                 self.parts[key] = parts
             now = time.monotonic()
@@ -92,11 +151,18 @@ class Manager:
                 self.on_update(key, st.RUNNING, pct, text, "")
 
         try:
-            self._attempts(key, url, title, cancel, progress)
+            self._attempts(key, url, title, cancel, progress, state)
         finally:
+            with self._lock:
+                state["active"].discard(key)
             self.parts.pop(key, None)
 
-    def _attempts(self, key: str, url: str, title: str, cancel: threading.Event, progress) -> None:
+    def _release(self, key: str, state: dict) -> bool:
+        """True if this link is still ours to update. False when pause() already put it back in the queue."""
+        with self._lock:
+            return key in state["active"]
+
+    def _attempts(self, key: str, url: str, title: str, cancel: threading.Event, progress, state: dict) -> None:
         for attempt in range(3):
             try:
                 paths = self._download(url, title, key, self.cfg, cancel, progress)
@@ -104,23 +170,22 @@ class Manager:
                 self.on_update(key, st.DONE, 100, "done" if len(paths) == 1 else f"done ({len(paths)} videos)", paths[0])
                 return
             except engine.Cancelled:
-                self.db.set(key, st.PENDING)
-                self.on_update(key, st.PENDING, 0, "paused", "")
-                return
+                return  # pause() has already returned this link to the queue
             except engine.Unreachable as e:  # blocked/offline site: retrying now will not help
-                self.db.set(key, st.FAILED, error="Site unreachable. " + str(e)[:300])
-                self.on_update(key, st.FAILED, 0, "site unreachable", "")
+                if self._release(key, state):
+                    self.db.set(key, st.FAILED, error="Site unreachable. " + str(e)[:300])
+                    self.on_update(key, st.FAILED, 0, "site unreachable", "")
                 return
             except engine.NoMedia as e:
-                self.db.set(key, st.NOMEDIA, error=str(e))
-                self.on_update(key, st.NOMEDIA, 0, "no video found", "")
+                if self._release(key, state):
+                    self.db.set(key, st.NOMEDIA, error=str(e))
+                    self.on_update(key, st.NOMEDIA, 0, "no video found", "")
                 return
             except Exception as e:  # network hiccup etc: back off and retry
+                if cancel.is_set():
+                    return
                 if attempt == 2 or cancel.wait(2 ** attempt * 2):
-                    if cancel.is_set():
-                        self.db.set(key, st.PENDING)
-                        self.on_update(key, st.PENDING, 0, "paused", "")
-                    else:
+                    if not cancel.is_set() and self._release(key, state):
                         self.db.set(key, st.FAILED, error=f"{type(e).__name__}: {str(e)[:200]}")
                         self.on_update(key, st.FAILED, 0, "failed", "")
                     return

@@ -10,7 +10,7 @@ $ff = (Get-Command ffmpeg -ErrorAction Stop).Source
 New-Item -ItemType Directory -Force build_cache\bin | Out-Null
 Copy-Item $ff build_cache\bin\ffmpeg.exe -Force
 
-& $py -m PyInstaller --noconfirm --clean --windowed --name MarkGrab --icon assets\markgrab.ico `
+& $py -m PyInstaller --noconfirm --clean --windowed --name MarkGrab --icon assets\markgrab.ico --add-data "assets\markgrab.ico;assets" `
     --collect-submodules yt_dlp --collect-data yt_dlp --collect-all curl_cffi --collect-all playwright `
     --exclude-module tkinter --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.QtQuick `
     --exclude-module PySide6.Qt3DCore --exclude-module PySide6.QtCharts --exclude-module PySide6.QtMultimedia `

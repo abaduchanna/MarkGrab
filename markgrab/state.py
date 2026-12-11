@@ -69,6 +69,18 @@ class State:
             self._db.commit()
             return cur.rowcount
 
+    def requeue_keys(self, keys: list[str]) -> int:
+        """Put these links back in the queue, whatever state they are in (used to download finished ones again)."""
+        n = 0
+        with self._lock:
+            for i in range(0, len(keys), 500):
+                part = keys[i:i + 500]
+                cur = self._db.execute(f"UPDATE jobs SET status='{PENDING}', error='' WHERE status!='{RUNNING}' AND key IN "
+                                       f"({','.join('?' * len(part))})", part)
+                n += cur.rowcount
+            self._db.commit()
+        return n
+
     def count_unreachable(self) -> int:
         return self._run("SELECT COUNT(*) FROM jobs WHERE status=? AND error LIKE 'Site unreachable%'", (FAILED,))[0][0]
 

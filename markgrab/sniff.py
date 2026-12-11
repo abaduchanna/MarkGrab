@@ -9,29 +9,32 @@ import html
 import json
 import re
 import threading
+import time
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
+
+from . import ads
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/131.0.0.0 Safari/537.36")
 VIDEO_EXT = ("mp4", "m3u8", "mpd", "webm", "mov", "m4v", "mkv", "flv", "ogv")
 _URL_RE = re.compile(r"https?://[^\s\"'<>\\)\]}]+?\.(?:%s)(?:\?[^\s\"'<>\\)\]}]*)?" % "|".join(VIDEO_EXT), re.I)
 _SEGMENT = re.compile(r"\.(ts|m4s|aac|vtt|srt|jpg|jpeg|png|gif|webp|css|js)(\?|$)", re.I)
-_AD_HINT = re.compile(r"(doubleclick|googlesyndication|adservice|/ads?/|vast|pixel|tracking)", re.I)
 
 
 @dataclass
 class Sniffed:
     direct: list[str] = field(default_factory=list)  # URLs that are the media itself
     embeds: list[str] = field(default_factory=list)  # iframes / player pages to try next
+    durs: dict[str, float] = field(default_factory=dict)  # seconds, where the browser could read them
 
     def add_direct(self, u: str) -> None:
-        if u and u not in self.direct and not _AD_HINT.search(u):
+        if u and u not in self.direct and not ads.is_ad_url(u):
             self.direct.append(u)
 
     def add_embed(self, u: str) -> None:
-        if u and u not in self.embeds and urlsplit(u).scheme in ("http", "https"):
+        if u and u not in self.embeds and urlsplit(u).scheme in ("http", "https") and not ads.is_ad_url(u):
             self.embeds.append(u)
 
 
@@ -66,6 +69,8 @@ class _Tags(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         a = {k.lower(): v for k, v in attrs if v is not None}
+        if tag in ("video", "source", "iframe", "embed") and ads.is_ad_attr(a.get("class"), a.get("id")):
+            return  # an ad container
         if tag == "meta":
             key = (a.get("property") or a.get("name") or "").lower()
             if key in ("og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream"):
@@ -160,9 +165,36 @@ def static_sniff(page_url: str, page_html: str | None = None, proxy: str | None 
 
 _browser_slots = threading.Semaphore(3)  # headless browsers are heavy; cap them
 _MEDIA_CT = ("video/", "application/vnd.apple.mpegurl", "application/x-mpegurl", "application/dash+xml")
+_SKIP_SELECTORS = [".ytp-ad-skip-button", ".ytp-skip-ad-button", ".videoAdUiSkipButton", ".jw-skip", ".vjs-skip-button",
+                   ".ima-skip", "#skip-button", "[class*='skip-ad' i]", "[class*='skipad' i]", "[class*='ad-skip' i]",
+                   "[id*='skip-ad' i]", "[class*='skip' i][class*='ad' i]"]
+_AD_PLAYING = (".vjs-ad-playing, .jw-flag-ads, .ima-ad-container, .ad-showing, .videoAdUi, .ytp-ad-player-overlay, "
+               ".plyr--ad-playing, .jw-flag-ads-vpaid, [class*='ad-playing' i], [class*='ads-playing' i]")  # player states only
+_JS_AD_PLAYING = "(s) => [...document.querySelectorAll(s)].some(e => e.offsetParent !== null || e.clientWidth > 0)"
+_JS_SKIP = """(sels) => {
+  for (const s of sels) { const e = document.querySelector(s); if (e) { e.click(); return true; } }
+  const t = [...document.querySelectorAll('button,[role=button],a,div')].find(
+      e => e.children.length < 3 && /^\\s*skip( ad| ads| in \\d+)?\\s*(>|»)?\\s*$/i.test(e.textContent || ''));
+  if (t) { t.click(); return true; }
+  return false; }"""
 _PLAY_SELECTORS = ["button[aria-label*='play' i]", ".vjs-big-play-button", ".plyr__control--overlaid",
                    ".jw-icon-display", ".ytp-large-play-button", "[class*='play-button' i]",
                    "[class*='play_btn' i]", "[class*='btn-play' i]", "video"]
+
+
+def _ad_playing(page) -> bool:
+    try:
+        return any(fr.evaluate(_JS_AD_PLAYING, _AD_PLAYING) for fr in page.frames)
+    except Exception:
+        return False
+
+
+def _skip_ads(page) -> None:
+    for fr in page.frames:  # skip buttons usually live inside the player iframe
+        try:
+            fr.evaluate(_JS_SKIP, _SKIP_SELECTORS)
+        except Exception:
+            pass
 
 
 def browser_available() -> bool:
@@ -176,6 +208,7 @@ def browser_available() -> bool:
 def browser_sniff(url: str, wait_s: float = 6.0, cancel: threading.Event | None = None,
                   proxy: str | None = None) -> Sniffed:
     out = Sniffed()
+    ad_urls: set[str] = set()
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -195,13 +228,15 @@ def browser_sniff(url: str, wait_s: float = 6.0, cancel: threading.Event | None 
             ctx = browser.new_context(user_agent=UA, viewport={"width": 1280, "height": 800}, ignore_https_errors=True)
             page = ctx.new_page()
 
+            ad_now = [False]  # True while the player is showing an ad
+
             def on_response(r):
                 try:
                     ct = (r.headers.get("content-type") or "").lower()
                     path = urlsplit(r.url).path.lower()
                     if any(ct.startswith(c) for c in _MEDIA_CT) or path.endswith((".m3u8", ".mpd", ".mp4", ".webm")):
                         if not _SEGMENT.search(path):
-                            out.add_direct(r.url)
+                            ad_urls.add(r.url) if ad_now[0] else out.add_direct(r.url)
                 except Exception:
                     pass
 
@@ -217,9 +252,25 @@ def browser_sniff(url: str, wait_s: float = 6.0, cancel: threading.Event | None 
                     page.click(sel, timeout=400, force=True, no_wait_after=True)
                 except Exception:
                     pass
-            page.wait_for_timeout(int(wait_s * 1000))
-            for src in page.evaluate("[...document.querySelectorAll('video,source')].map(v=>v.currentSrc||v.src)"):
-                if src and src.startswith("http"):
+            start = time.monotonic()
+            while time.monotonic() - start < wait_s + 25:  # click "Skip ad", and wait out ads that cannot be skipped
+                if cancel is not None and cancel.is_set():
+                    break
+                ad_now[0] = _ad_playing(page)
+                if ad_now[0]:
+                    _skip_ads(page)
+                elif time.monotonic() - start >= wait_s:
+                    break
+                page.wait_for_timeout(500)
+            ad_now[0] = False
+            for src, dur in page.evaluate("[...document.querySelectorAll('video')].map(v=>"
+                                          "[v.currentSrc||v.src, isFinite(v.duration)?v.duration:0])"):
+                if src and src.startswith("http") and src not in ad_urls:
+                    out.add_direct(src)
+                    if dur:
+                        out.durs[src] = dur
+            for src in page.evaluate("[...document.querySelectorAll('source')].map(v=>v.src)"):
+                if src and src.startswith("http") and src not in ad_urls:
                     out.add_direct(src)
             for fr in page.frames:  # player iframes become next-hop candidates
                 if fr.url.startswith("http") and fr.url != page.url:
@@ -228,5 +279,5 @@ def browser_sniff(url: str, wait_s: float = 6.0, cancel: threading.Event | None 
             pass
         finally:
             browser.close()
-    out.direct = rank(out.direct)
+    out.direct = rank([u for u in out.direct if u not in ad_urls])
     return out

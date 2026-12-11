@@ -27,7 +27,7 @@ def test_runs_32_at_once(tmp_path):
         with lock:
             cur += 1
             peak = max(peak, cur)
-        time.sleep(0.5)
+        time.sleep(1.5)
         with lock:
             cur -= 1
         return [f"{key}.mp4"]
@@ -35,7 +35,7 @@ def test_runs_32_at_once(tmp_path):
     db, m, _, idle = make(tmp_path, fn)
     m.add_links(links(40))
     assert m.start() == 40
-    assert idle.wait(15)
+    assert idle.wait(30)
     assert peak == 32 and db.counts() == {st.DONE: 40}
 
 

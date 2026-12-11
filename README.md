@@ -20,8 +20,8 @@ Windows desktop app, built with PySide6 (Qt) and yt-dlp.
 The left rail has the download lists (Queue, Downloading, Finished, Problems, All links, each with a live count), then **Sources** and **Settings**.
 
 1. **Sources:** tick the browser profiles (or add an exported bookmarks file) and press **Scan bookmarks**. The page shows how many bookmarks were read, how many duplicates were removed and how many links are new.
-2. **Queue:** press **Start**. **Pause** keeps partial files; **Resume** continues from them. **Retry problems** puts failed links back in the queue.
-3. **Settings:** speed, deep detection, cookies from a browser, proxy and the save folder.
+2. **Queue:** press **Start**. **Pause** and **Stop** act at once and put running links back in the queue; partial files are kept and **Resume** continues from them. **Retry problems** (also while downloading) puts failed links back in the queue. In **Finished**, tick links (or **Select all**) and press **Queue again** to download them again.
+3. **Settings:** speed, deep detection, skip ads, cookies from a browser, proxy and the save folder. **Save settings** applies them at once, also to a download that is running.
 
 ## Finding the video
 
@@ -30,6 +30,10 @@ A page is not given up on after the first try. For each link MarkGrab runs these
 1. yt-dlp on the page URL (1800+ site extractors and its generic HTML5/HLS/DASH finder).
 2. The page HTML: `og:video`, `<video>` / `<source>`, JSON-LD `contentUrl`, media URLs inside inline scripts, and player iframes (followed two levels deep).
 3. A hidden Edge/Chrome window (Deep detection, on by default): opens the page, presses play and watches the network for `.m3u8`, `.mpd` and `.mp4` responses.
+
+### Ads
+
+With **Skip ads** on (default), ad networks and ad-serving URLs (VAST/VMAP tags, pre-rolls, tracker hosts) are ignored, `<video>` elements inside ad containers are ignored, and the hidden browser clicks *Skip ad* and waits out ads it cannot skip. Candidates are ranked by measured length, so a long video is tried before short clips. If only a clip under 45 seconds is found, MarkGrab looks once more for a longer video before keeping it.
 
 No tool can guarantee every page. DRM-protected video and players that only expose in-memory (blob/MSE) streams are not supported.
 

@@ -21,7 +21,9 @@ from urllib.parse import urlsplit
 import yt_dlp
 from yt_dlp.utils import DownloadCancelled
 
-from . import chunked, sniff
+from concurrent.futures import ThreadPoolExecutor
+
+from . import ads, chunked, sniff
 
 chunked.install()  # plain http(s) files download as up to 32 parallel byte ranges
 
@@ -101,6 +103,7 @@ class Config:
     proxy: str | None = None  # e.g. "http://127.0.0.1:8080" or "socks5://127.0.0.1:1080" (VPN/proxy app)
     use_browser_sniff: bool = True
     max_playlist: int = 25
+    skip_ads: bool = True  # prefer the real video over ads, pre-rolls and short previews
 
 
 def ffmpeg_dir() -> str | None:
@@ -190,6 +193,43 @@ def _probe(path: str) -> tuple[int, str, bool]:
     return max((int(h) for _w, h in sizes), default=0), ext, "Video:" in r.stderr
 
 
+_DUR = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+
+
+def _duration_of(args: list[str], timeout: int) -> float | None:
+    """Ask ffmpeg for the length of a file or stream. None when unknown (live streams, errors)."""
+    ff = ffmpeg_dir()
+    exe = os.path.join(ff, "ffmpeg.exe") if ff else "ffmpeg"
+    try:
+        r = subprocess.run([exe, "-hide_banner", *args], capture_output=True, text=True, errors="ignore",
+                           timeout=timeout, creationflags=NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = _DUR.search(r.stderr)
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else None
+
+
+def file_duration(path: str) -> float | None:
+    return _duration_of(["-i", path], 60)
+
+
+def stream_duration(url: str, referer: str | None = None, proxy: str | None = None) -> float | None:
+    args = ["-user_agent", sniff.UA]
+    if referer:
+        args += ["-referer", referer]
+    if proxy and proxy.startswith("http"):
+        args += ["-http_proxy", proxy]
+    return _duration_of(args + ["-i", url], 20)
+
+
+def _rm(path: str) -> None:
+    for p in (path, path + ".parts"):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
 def enforce(path: str, cfg: Config) -> str:
     """Guarantee mp4 and height <= max_height, whichever tier produced the file."""
     height, ext, has_video = _probe(path)
@@ -243,6 +283,54 @@ def download(url: str, title: str, key: str, cfg: Config, cancel: threading.Even
 
 
 def _tiers(url: str, title: str, key: str, cfg: Config, cancel: threading.Event, progress: Progress) -> list[str]:
+    got = _find(url, title, key, cfg, cancel, progress)
+    return _skip_short(got, url, title, key, cfg, cancel, progress) if cfg.skip_ads else got
+
+
+def _skip_short(got: list[str], url: str, title: str, key: str, cfg: Config, cancel: threading.Event,
+                progress: Progress) -> list[str]:
+    """Ads and previews are short. Drop short clips when longer ones were found; when only a short clip was
+    found, look once more on the page for a longer video before settling for it."""
+    durs = {p: file_duration(p) for p in got}
+    keep = [p for p, d in durs.items() if d is None or d >= ads.AD_MAX_S]
+    if keep:
+        for p in got:
+            if p not in keep:
+                _rm(p)
+        return keep
+    progress(1, "short clip, looking for the main video")
+    try:
+        page, html_text = sniff.fetch(url, proxy=cfg.proxy)
+        cands = [u for u in sniff.static_sniff(page, html_text).direct[:8] if not ads.is_ad_url(u)]
+        with ThreadPoolExecutor(4) as ex:
+            lens = list(ex.map(lambda u: stream_duration(u, page, cfg.proxy), cands))
+    except Exception:
+        return got
+    tmpl = _tmpl(title or "video", key).replace("].%(ext)s", "] main.%(ext)s")
+    for u in [u for u, d in zip(cands, lens) if d and d >= ads.AD_MAX_S][:3]:
+        if cancel.is_set():
+            raise Cancelled()
+        try:
+            new = [enforce(p, cfg) for p in _ydl(u, cfg, cancel, progress, tmpl, page, False)]
+        except Cancelled:
+            raise
+        except Exception:
+            continue
+        for p in got:
+            _rm(p)
+        out = []
+        for p in new:  # the temporary " main" name is only there so it cannot collide with the clip just removed
+            final = p.replace(" main.", ".")
+            try:
+                os.replace(p, final)
+                out.append(final)
+            except OSError:
+                out.append(p)
+        return out
+    return got
+
+
+def _find(url: str, title: str, key: str, cfg: Config, cancel: threading.Event, progress: Progress) -> list[str]:
     """Run the detection tiers in order."""
     os.makedirs(cfg.out_dir, exist_ok=True)
     errors: list[str] = []
@@ -261,13 +349,28 @@ def _tiers(url: str, title: str, key: str, cfg: Config, cancel: threading.Event,
             errors.append(f"{type(e).__name__}: {str(e)[:160]}")
             return None
 
+    def order(cands: list[str], page: str, known: dict[str, float]) -> list[str]:
+        """Drop ad URLs, then try the long candidates first and the short ones (ads, previews) last."""
+        if not cfg.skip_ads:
+            return cands
+        cands = [u for u in cands if not ads.is_ad_url(u)]
+        if len(cands) < 2:
+            return cands
+        with ThreadPoolExecutor(4) as ex:
+            durs = list(ex.map(lambda u: known.get(u) or stream_duration(u, page, cfg.proxy), cands))
+        long_ = [u for u, d in zip(cands, durs) if d is None or d >= ads.AD_MAX_S]
+        short = [u for u, d in zip(cands, durs) if d is not None and d < ads.AD_MAX_S]
+        if short and long_:
+            progress(1, "skipping ads")
+        return long_ + short
+
     def try_sniffed(s: sniff.Sniffed, page: str, depth: int) -> list[str] | None:
-        for cand in s.direct[:8]:
+        for cand in order(s.direct[:8], page, s.durs)[:8]:
             progress(1, "found stream")
             if (got := attempt(cand, page, own_name=True)):
                 return got
         if depth < 2:
-            for emb in s.embeds[:4]:  # player iframes: let yt-dlp try them, then sniff them too
+            for emb in [e for e in s.embeds if not (cfg.skip_ads and ads.is_ad_url(e))][:4]:  # player iframes: let yt-dlp try them, then sniff them too
                 progress(1, "embedded player")
                 if (got := attempt(emb, page, own_name=False)):
                     return got

@@ -15,7 +15,7 @@ import time
 import traceback
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import (QAbstractTableModel, QByteArray, QModelIndex, QObject, QPointF, QRectF, QSettings,
+from PySide6.QtCore import (QAbstractTableModel, QByteArray, QEvent, QModelIndex, QObject, QPointF, QRectF, QSettings,
                             QSortFilterProxyModel, Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
@@ -133,6 +133,8 @@ ICONS = {
                '<line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/>'
                '<line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/>',
     "play": '<polygon points="6 3 20 12 6 21 6 3"/>',
+    "stop": '<rect x="5" y="5" width="14" height="14" rx="2"/>',
+    "save": '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>',
     "pause": '<rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/>',
     "retry": '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
     "folder": '<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>',
@@ -191,6 +193,7 @@ class JobModel(QAbstractTableModel):
         self.rows: list[dict] = []
         self.pos: dict[str, int] = {}
         self.parts: dict[str, list] = {}  # key -> progress of each chunk (shared with the Manager)
+        self.checked: set[str] = set()  # keys ticked in the Finished view
         self.live: dict[str, float] = {}  # running key -> MB/s, so the totals never scan 48k rows
 
     def load(self, db_rows: list[tuple]) -> None:
@@ -200,6 +203,7 @@ class JobModel(QAbstractTableModel):
                           old=(s == st.DONE), hay=f"{t or ''} {u}".lower())
                      for k, u, t, _src, s, p, e in db_rows]
         self.pos = {r["key"]: i for i, r in enumerate(self.rows)}
+        self.checked.clear()
         self.live.clear()
         self.endResetModel()
 
@@ -358,10 +362,28 @@ class RowDelegate(QStyledItemDelegate):
     mono = QFont("Consolas")
     mono.setPixelSize(13)
 
+    checkable = False  # Finished view: a tick box in front of every name
+    checked: set = set()
+    on_toggle = None
+
     def sizeHint(self, option, index):
         s = super().sizeHint(option, index)
         s.setHeight(54)
         return s
+
+    @staticmethod
+    def _box(rect) -> QRectF:
+        return QRectF(rect.x() + 14, rect.center().y() - 9, 18, 18)
+
+    def editorEvent(self, event, model, option, index):
+        if (self.checkable and index.column() == 0 and event.type() == QEvent.MouseButtonRelease
+                and event.button() == Qt.LeftButton and event.position().x() < option.rect.x() + 42):
+            key = index.data(Qt.UserRole)["key"]
+            self.checked.symmetric_difference_update({key})
+            if self.on_toggle:
+                self.on_toggle()
+            return True
+        return False
 
     def paint(self, p: QPainter, opt, index):
         r = index.data(Qt.UserRole)
@@ -389,6 +411,16 @@ class RowDelegate(QStyledItemDelegate):
 
     def _name(self, p, opt, r) -> None:
         rect = opt.rect.adjusted(12, 0, -12, 0)
+        if self.checkable:
+            on = r["key"] in self.checked
+            box = self._box(opt.rect)
+            p.setPen(QPen(QColor(T.accent if on else T.faint), 1.4))
+            p.setBrush(QColor(T.accent) if on else QColor(T.surface))
+            p.drawRoundedRect(box, 5, 5)
+            if on:
+                p.setPen(QPen(QColor(T.accent_text), 2.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.drawPolyline(Check._tick(box))
+            rect = rect.adjusted(34, 0, 0, 0)
         f = QFont(opt.font)
         f.setPixelSize(13)
         p.setFont(f)
@@ -496,6 +528,7 @@ class Window(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"MarkGrab {__version__}")
+        self.setWindowIcon(app_icon())
         self.resize(1320, 820)
         self.setMinimumSize(1080, 680)
         self.settings = QSettings("MarkGrab", "MarkGrab")
@@ -507,7 +540,6 @@ class Window(QMainWindow):
         self.counts: dict[str, int] = {}
         self.t_run = 0.0
         self.done_at_start = 0
-        self.stopping = False
         self.sources = bookmarks.list_sources()
         self._build()
         self.bridge.update.connect(self._on_update)
@@ -599,14 +631,18 @@ class Window(QMainWindow):
         self.retry_btn.clicked.connect(self._retry)
         self.open_btn = button("Open folder", "folder", "ghost", "Open the folder your videos are saved in")
         self.open_btn.clicked.connect(self._open_folder)
-        self.pause_btn = button("Pause", "pause")
-        self.pause_btn.setMinimumWidth(190)
+        self.pause_btn = button("Pause", "pause", tip="Pause now. Partial files are kept; Resume continues from them")
+        self.pause_btn.setMinimumWidth(110)
         self.pause_btn.clicked.connect(self._pause)
         self.pause_btn.hide()
+        self.stop_btn = button("Stop", "stop", tip="Stop now. Running links go back to the queue")
+        self.stop_btn.setMinimumWidth(110)
+        self.stop_btn.clicked.connect(self._stop)
+        self.stop_btn.hide()
         self.start_btn = button("Start", "play", "primary")
         self.start_btn.setMinimumWidth(190)
         self.start_btn.clicked.connect(self._start)
-        for w in (self.retry_btn, self.open_btn, self.pause_btn, self.start_btn):
+        for w in (self.retry_btn, self.open_btn, self.pause_btn, self.stop_btn, self.start_btn):
             head.addWidget(w)
         body.addLayout(head)
         self.status = label("Choose your browsers under Sources, then scan.", "muted", True)
@@ -647,7 +683,10 @@ class Window(QMainWindow):
         self.proxy.setSourceModel(self.model)
         self.table = QTableView()
         self.table.setModel(self.proxy)
-        self.table.setItemDelegate(RowDelegate(self.table))
+        self.delegate = RowDelegate(self.table)
+        self.delegate.checked = self.model.checked
+        self.delegate.on_toggle = self._picked
+        self.table.setItemDelegate(self.delegate)
         self.table.setMouseTracking(True)
         self.table.viewport().setAttribute(Qt.WA_Hover)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -689,6 +728,19 @@ class Window(QMainWindow):
             el.addWidget(w, 0, Qt.AlignHCenter)
         el.addSpacing(8)
         el.addWidget(self.empty_btn, 0, Qt.AlignHCenter)
+        self.pickbar = QWidget()
+        pb = QHBoxLayout(self.pickbar)
+        pb.setContentsMargins(4, 0, 0, 0)
+        self.pick_all = Check("Select all")
+        self.pick_all.clicked.connect(self._pick_all)
+        self.pick_note = label("", "muted")
+        self.requeue_btn = button("Queue again", "retry", "primary", "Put the ticked finished links back in the queue")
+        self.requeue_btn.clicked.connect(self._requeue_checked)
+        pb.addWidget(self.pick_all)
+        pb.addWidget(self.pick_note, 1)
+        pb.addWidget(self.requeue_btn)
+        self.pickbar.hide()
+        body.addWidget(self.pickbar)
         self.stack = QStackedWidget()
         self.stack.addWidget(self.table)
         self.stack.addWidget(empty)
@@ -815,7 +867,17 @@ class Window(QMainWindow):
         v.addWidget(wrap)
         v.addStretch()
         scroll.setWidget(inner)
-        pv.addWidget(scroll)
+        pv.addWidget(scroll, 1)
+        pv.addWidget(rule())
+        foot = QHBoxLayout()
+        foot.setContentsMargins(40, 12, 40, 12)
+        self.save_note = label("", "muted")
+        self.save_btn = button("Save settings", "save", "primary", "Save and apply now. Running downloads keep their chunk count until they finish")
+        self.save_btn.setMinimumWidth(170)
+        self.save_btn.clicked.connect(self._save_settings)
+        foot.addWidget(self.save_note, 1)
+        foot.addWidget(self.save_btn)
+        pv.addLayout(foot)
 
         col.addWidget(label("Settings", "h1"))
 
@@ -860,6 +922,11 @@ class Window(QMainWindow):
                                         "play and watch the network.")
         self.deep = Check("Deep detection")
         col.addWidget(self.deep)
+        self.ads = Check("Skip ads")
+        self.ads.setToolTip("Ignore ad networks and ad players, click Skip ad, and prefer a longer video over a short clip")
+        col.addWidget(self.ads)
+        col.addWidget(label("Ad networks, pre-rolls and clips under 45 seconds are not downloaded when the page has a "
+                            "longer video.", "small", True))
         col.addSpacing(6)
         col.addWidget(label("Use cookies from a browser, for videos behind a login"))
         self.cookies = QComboBox()
@@ -887,6 +954,7 @@ class Window(QMainWindow):
         self.par.setValue(int(self.settings.value("workers", MAX_WORKERS)))
         self.chunk.setValue(int(self.settings.value("chunks", MAX_CHUNKS)))
         self.deep.setChecked(self.settings.value("deep", "true") == "true")
+        self.ads.setChecked(self.settings.value("ads", "true") == "true")
         self.cookies.setCurrentText(self.settings.value("cookies", "Off"))
         self.proxy_edit.setText(self.settings.value("proxy", ""))
         self._sync_preset()
@@ -896,9 +964,48 @@ class Window(QMainWindow):
         self.pages.setCurrentIndex(0)
         self._set_filter(mode)
 
+    def _pick_all(self) -> None:
+        keys = {self.proxy.index(i, 0).data(Qt.UserRole)["key"] for i in range(self.proxy.rowCount())}
+        if self.pick_all.isChecked():
+            self.model.checked |= keys
+        else:
+            self.model.checked -= keys
+        self._picked()
+
+    def _picked(self) -> None:
+        self.table.viewport().update()
+        shown = [self.proxy.index(i, 0).data(Qt.UserRole)["key"] for i in range(self.proxy.rowCount())]
+        n = len(self.model.checked)
+        self.pick_all.setChecked(bool(shown) and all(k in self.model.checked for k in shown))
+        self.pick_note.setText(f"{n:,} ticked" if n else "Tick finished links to download them again.")
+        self.requeue_btn.setEnabled(n > 0)
+        self.requeue_btn.setText(f"Queue again ({n:,})" if n else "Queue again")
+
+    def _requeue_checked(self) -> None:
+        keys = [k for k in self.model.checked if self.model.rows[self.model.pos[k]]["status"] != st.RUNNING]
+        if not keys:
+            return
+        self.db.requeue_keys(keys)
+        self.model.checked.clear()
+        for k in keys:
+            self.model.rows[self.model.pos[k]].update(status=st.PENDING, pct=0.0, text="", speed="", old=False)
+        self.model.dataChanged.emit(self.model.index(0, 0), self.model.index(len(self.model.rows) - 1, len(COLS) - 1))
+        if self.mgr.running:
+            self.mgr.add_jobs(keys)
+        self.proxy.invalidate()
+        self._picked()
+        self._refresh()
+        self.status.setText(f"{len(keys):,} links are queued again." + (" Press Start to run them." if not self.mgr.running else ""))
+
     def _set_filter(self, mode: str) -> None:
         self.proxy.mode = mode
         self.proxy.invalidate()
+        pick = mode == "Finished"
+        self.delegate.checkable = pick
+        self.pickbar.setVisible(pick)
+        if not pick:
+            self.model.checked.clear()
+        self._picked()
         self.title.setText(TITLE.get(mode, "Downloads"))
         self._update_empty()
 
@@ -1012,7 +1119,7 @@ class Window(QMainWindow):
             self.banner.setText(f"{unreach:,} links could not be opened because their sites are unreachable from this "
                                 "network. Turn on a VPN or set a proxy in Settings, then press Retry problems.")
         self.banner.setVisible(bool(unreach))
-        self.retry_btn.setEnabled(bad > 0 and not self.mgr.running)
+        self.retry_btn.setEnabled(bad > 0)  # also while running: the links join the current run
         self._sync_buttons()
         self._update_empty()
 
@@ -1021,8 +1128,7 @@ class Window(QMainWindow):
         running = self.mgr.running
         self.start_btn.setVisible(not running)
         self.pause_btn.setVisible(running)
-        self.pause_btn.setEnabled(not self.stopping)
-        self.pause_btn.setText("Pausing..." if self.stopping else "Pause")
+        self.stop_btn.setVisible(running)
         if waiting:
             started = self.counts.get(st.DONE, 0) or self.counts.get(st.FAILED, 0) or self.counts.get(st.NOMEDIA, 0)
             self.start_btn.setText(f"{'Resume' if started else 'Start'} {waiting:,} downloads")
@@ -1053,18 +1159,40 @@ class Window(QMainWindow):
             self._refresh()
 
     # ---- run control -------------------------------------------------------------------------
-    def _start(self) -> None:
+    def _apply_settings(self) -> bool:
+        """Copy the Settings page into the live config and save it. Everything except a download that is
+        already running picks it up immediately; 'downloads at once' is applied to the current run too."""
         out = self.out.text().strip()
         try:
             os.makedirs(out, exist_ok=True)
         except OSError as e:
             QMessageBox.warning(self, "MarkGrab", f"Cannot use that folder: {e}")
+            return False
+        c = self.cfg
+        c.out_dir, c.workers, c.chunks = out, self.par.value(), self.chunk.value()
+        c.use_browser_sniff, c.skip_ads = self.deep.isChecked(), self.ads.isChecked()
+        c.cookies_browser = None if self.cookies.currentText() == "Off" else self.cookies.currentText().lower()
+        c.proxy = self.proxy_edit.text().strip() or None
+        self.mgr.set_workers(c.workers)
+        self._save_values()
+        return True
+
+    def _save_values(self) -> None:
+        for k, v in (("out", self.out.text()), ("workers", self.par.value()), ("chunks", self.chunk.value()),
+                     ("deep", "true" if self.deep.isChecked() else "false"),
+                     ("ads", "true" if self.ads.isChecked() else "false"), ("cookies", self.cookies.currentText()),
+                     ("proxy", self.proxy_edit.text().strip())):
+            self.settings.setValue(k, v)
+        self.settings.sync()
+
+    def _save_settings(self) -> None:
+        if self._apply_settings():
+            self.save_note.setText("Saved. New downloads use these values now.")
+            QTimer.singleShot(4000, lambda: self.save_note.setText(""))
+
+    def _start(self) -> None:
+        if not self._apply_settings():
             return
-        self.cfg.out_dir, self.cfg.workers, self.cfg.chunks = out, self.par.value(), self.chunk.value()
-        self.cfg.use_browser_sniff = self.deep.isChecked()
-        self.cfg.cookies_browser = None if self.cookies.currentText() == "Off" else self.cookies.currentText().lower()
-        self.cfg.proxy = self.proxy_edit.text().strip() or None
-        self.stopping = False
         self.t_run, self.done_at_start = time.monotonic(), self.counts.get(st.DONE, 0)
         n = self.mgr.start()
         if not n:
@@ -1076,13 +1204,15 @@ class Window(QMainWindow):
         self._refresh()
 
     def _pause(self) -> None:
-        self.stopping = True
-        self.mgr.pause()
-        self.status.setText("Pausing. Partial downloads are kept and continue when you press Resume.")
-        self._sync_buttons()
+        self.mgr.pause()  # instant: running links are Queued again before this returns
+        self.status.setText("Paused. Partial downloads are kept; press Resume to continue from them.")
+
+    def _stop(self) -> None:
+        self.mgr.stop()
+        self.tab_btns["Unfinished"].click()
+        self.status.setText("Stopped. Running links are back in the queue. Press Start to run them again.")
 
     def _on_idle(self) -> None:
-        self.stopping = False
         self._flush()
         self._refresh()
         c = self.counts
@@ -1092,9 +1222,15 @@ class Window(QMainWindow):
                             f"{c.get(st.FAILED, 0) + c.get(st.NOMEDIA, 0):,} with problems.")
 
     def _retry(self) -> None:
+        running = self.mgr.running
         n = self.mgr.retry_failed()
-        self._reload()
-        self.status.setText(f"{n:,} problem links are waiting again. Press Start." if n else "No problem links to retry.")
+        if not running:
+            self._reload()
+        else:
+            self._flush()
+            self._refresh()
+        self.status.setText(("Retrying " if running else "") + (f"{n:,} problem links " + (
+            "joined the current run." if running else "are waiting again. Press Start.") if n else "No problem links to retry."))
 
     def _open_folder(self) -> None:
         path = self.out.text().strip()
@@ -1156,12 +1292,7 @@ class Window(QMainWindow):
                 pass
 
     def closeEvent(self, e) -> None:
-        self.settings.setValue("out", self.out.text())
-        self.settings.setValue("workers", self.par.value())
-        self.settings.setValue("chunks", self.chunk.value())
-        self.settings.setValue("deep", "true" if self.deep.isChecked() else "false")
-        self.settings.setValue("cookies", self.cookies.currentText())
-        self.settings.setValue("proxy", self.proxy_edit.text().strip())
+        self._save_values()
         self.settings.setValue("checked", [s.path for s in self._checked_sources()])
         self.mgr.pause()  # running jobs return to 'pending' and resume next time
         e.accept()
@@ -1187,8 +1318,39 @@ def _excepthook(kind, value, tb) -> None:
                              f"{os.path.join(st.data_dir(), 'error.log')}")
 
 
+def app_icon() -> QIcon:
+    """Window, title bar and taskbar icon: the packaged .ico when present, else drawn so it is never missing."""
+    for base in (getattr(sys, "_MEIPASS", ""), os.path.join(os.path.dirname(__file__), "..")):
+        f = os.path.join(base, "assets", "markgrab.ico")
+        if base and os.path.isfile(f):
+            ic = QIcon(f)
+            if not ic.isNull():
+                return ic
+    ic = QIcon()
+    for size in (16, 24, 32, 48, 64, 128, 256):
+        pm = QPixmap(size, size)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(T.accent))
+        p.drawRoundedRect(QRectF(0, 0, size, size), size * 0.22, size * 0.22)
+        svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{T.accent_text}" '
+               f'stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">{ICONS["download"]}</svg>')
+        QSvgRenderer(QByteArray(svg.encode())).render(p, QRectF(size * 0.2, size * 0.2, size * 0.6, size * 0.6))
+        p.end()
+        ic.addPixmap(pm)
+    return ic
+
+
 def main() -> int:
+    if sys.platform == "win32":  # own identity, so Windows shows MarkGrab's icon on the taskbar, not python's
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MarkGrab.App")
+        except Exception:
+            pass
     app = QApplication(sys.argv)
+    app.setWindowIcon(app_icon())
     app.setStyleSheet(QSS)
     app.setFont(QFont("Segoe UI", 10))
     sys.excepthook = _excepthook
