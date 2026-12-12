@@ -353,16 +353,19 @@ def _find(url: str, title: str, key: str, cfg: Config, cancel: threading.Event, 
         """Drop ad URLs, then try the long candidates first and the short ones (ads, previews) last."""
         if not cfg.skip_ads:
             return cands
+        all_ = cands
         cands = [u for u in cands if not ads.is_ad_url(u)]
+        if not cands:
+            return all_  # the filter must never leave nothing to try: a false positive would mean no download
         if len(cands) < 2:
-            return cands
+            return cands + [u for u in all_ if u not in cands]
         with ThreadPoolExecutor(4) as ex:
             durs = list(ex.map(lambda u: known.get(u) or stream_duration(u, page, cfg.proxy), cands))
         long_ = [u for u, d in zip(cands, durs) if d is None or d >= ads.AD_MAX_S]
         short = [u for u, d in zip(cands, durs) if d is not None and d < ads.AD_MAX_S]
         if short and long_:
             progress(1, "skipping ads")
-        return long_ + short
+        return long_ + short + [u for u in all_ if u not in cands]
 
     def try_sniffed(s: sniff.Sniffed, page: str, depth: int) -> list[str] | None:
         for cand in order(s.direct[:8], page, s.durs)[:8]:

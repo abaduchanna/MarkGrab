@@ -279,5 +279,5 @@ def browser_sniff(url: str, wait_s: float = 6.0, cancel: threading.Event | None 
             pass
         finally:
             browser.close()
-    out.direct = rank([u for u in out.direct if u not in ad_urls])
+    out.direct = rank([u for u in out.direct if u not in ad_urls] or list(ad_urls))  # all flagged as ads: try them anyway
     return out

@@ -65,3 +65,10 @@ def test_a_lone_short_clip_is_kept_when_nothing_longer_exists(tmp_path, monkeypa
     got = engine._skip_short([str(clip)], "https://s.test/p", "t", "k", _cfg(tmp_path),
                              __import__("threading").Event(), lambda *a: None)
     assert got == [str(clip)] and clip.exists()
+
+
+def test_normal_urls_are_not_mistaken_for_ads():
+    for u in ("https://cdn.x.com/hls/1/master.m3u8?token=abc&ad=0", "https://v.site.com/pixel-art/play.mp4",
+              "https://cdn.x.com/media/banner/1/index.m3u8", "https://x.com/tracking-tips/v.mp4",
+              "https://x.com/sponsored-by/v.mp4"):
+        assert not ads.is_ad_url(u), u

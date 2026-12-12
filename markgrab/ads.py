@@ -18,8 +18,8 @@ _AD_HOSTS = (
     "adcash", "mgid", "yllix", "plugrush", "tubecorporate", "a-ads", "adserver", "adtng",
 )
 _AD_URL = re.compile(
-    r"(%s)|(/|[?&=_.-])(ads?|adv|advert\w*|vast|vmap|vpaid|preroll|pre-roll|midroll|postroll|sponsor\w*|"
-    r"banner|bumper|adserving|tracking|pixel)([/?&=_.-]|$)" % "|".join(re.escape(h) for h in _AD_HOSTS),
+    r"(%s)|(/|[_.-])(ads|vast|vmap|vpaid|preroll|pre-roll|midroll|postroll|adserving|advert\w*)([/_.-]|$)"
+    % "|".join(re.escape(h) for h in _AD_HOSTS),
     re.I)
 _AD_ATTR = re.compile(r"(^|[\s_-])(ads?|advert\w*|advertisement|preroll|sponsor\w*|ima-ad|vast)($|[\s_-])", re.I)
 
