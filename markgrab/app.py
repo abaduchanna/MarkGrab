@@ -953,6 +953,11 @@ class Window(QMainWindow):
             r = QHBoxLayout()
             r.setSpacing(14)
             box.setFixedWidth(72)
+            _tip = ("How many different videos download at the same time. Higher is faster until your internet is full."
+                    if text.startswith("Downloads") else
+                    "How many pieces each single video is split into, downloaded together like IDM. Higher is faster per file.")
+            sl.setToolTip(_tip)
+            box.setToolTip(_tip)
             r.addWidget(sl, 1)
             r.addWidget(box)
             col.addLayout(r)
@@ -987,6 +992,7 @@ class Window(QMainWindow):
         r2 = QHBoxLayout()
         r2.setSpacing(8)
         self.out = QLineEdit()
+        self.out.setToolTip("The folder where finished videos are saved.")
         pick = button("Browse", "folder")
         pick.clicked.connect(self._pick_out)
         r2.addWidget(self.out, 1)
@@ -1395,6 +1401,11 @@ def main() -> int:
         except Exception:
             pass
     app = QApplication(sys.argv)
+    try:
+        from markgrab import ui_tooltips_qt
+        ui_tooltips_qt.install(app)
+    except Exception:
+        pass  # tooltips are cosmetic
     app.setWindowIcon(app_icon())
     app.setStyleSheet(QSS)
     app.setFont(QFont("Segoe UI", 10))
