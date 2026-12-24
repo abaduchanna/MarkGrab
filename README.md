@@ -2,10 +2,16 @@
 
 Download the videos from your browser bookmarks. Pick your browsers, MarkGrab reads the bookmarks, removes duplicates, finds the video on each page and saves it as an mp4 of 720p or lower.
 
-Windows desktop app, built with PySide6 (Qt) and yt-dlp.
+Desktop app for Windows, Mac and Linux, built with PySide6 (Qt) and yt-dlp.
 
 **Site:** https://abaduchanna.github.io/MarkGrab/ 
-**Download:** [latest release](https://github.com/abaduchanna/MarkGrab/releases/latest) (`MarkGrab_Setup.exe`, installs for your user, no admin needed)
+**Download:** [latest release](https://github.com/abaduchanna/MarkGrab/releases/latest) 
+
+- **Windows:** `MarkGrab_Setup.exe`, installs for your user, no admin needed
+- **Mac:** `MarkGrab-macOS.dmg` (macOS 15 or newer is what it is tested on). It is not signed with an Apple certificate: the first time, open it, then allow it in System Settings > Privacy & Security
+- **Linux:** `MarkGrab-Linux-x64.tar.gz`, unpack and run `MarkGrab/MarkGrab`
+
+Browser-only video pages need Chrome or Edge installed
 
 ## What it does
 

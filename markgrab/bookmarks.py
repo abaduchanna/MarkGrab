@@ -8,28 +8,41 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
 import tempfile
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-LOCAL = os.environ.get("LOCALAPPDATA", "")
-ROAMING = os.environ.get("APPDATA", "")
+_HOME = os.path.expanduser("~")
 
-# (label, root directory). Chromium roots hold one folder per profile.
-_CHROMIUM = [
-    ("Chrome", os.path.join(LOCAL, "Google", "Chrome", "User Data")),
-    ("Edge", os.path.join(LOCAL, "Microsoft", "Edge", "User Data")),
-    ("Brave", os.path.join(LOCAL, "BraveSoftware", "Brave-Browser", "User Data")),
-    ("Vivaldi", os.path.join(LOCAL, "Vivaldi", "User Data")),
-    ("Chromium", os.path.join(LOCAL, "Chromium", "User Data")),
-]
-# Opera keeps the Bookmarks file directly in its profile folder.
-_OPERA = [
-    ("Opera", os.path.join(ROAMING, "Opera Software", "Opera Stable")),
-    ("Opera GX", os.path.join(ROAMING, "Opera Software", "Opera GX Stable")),
-]
-_FIREFOX_ROOT = os.path.join(ROAMING, "Mozilla", "Firefox", "Profiles")
+
+def _roots(platform: str) -> tuple[list[tuple[str, str]], list[tuple[str, str]], str]:
+    """(Chromium roots, Opera profile folders, Firefox profiles folder) for one operating system.
+    Chromium roots hold one folder per profile; Opera keeps Bookmarks directly in its folder."""
+    names = ("Chrome", "Edge", "Brave", "Vivaldi", "Chromium")
+    if platform == "win32":
+        base, roaming = os.environ.get("LOCALAPPDATA", ""), os.environ.get("APPDATA", "")
+        dirs = ("Google/Chrome/User Data", "Microsoft/Edge/User Data", "BraveSoftware/Brave-Browser/User Data",
+                "Vivaldi/User Data", "Chromium/User Data")
+        opera = (os.path.join(roaming, "Opera Software", "Opera Stable"),
+                 os.path.join(roaming, "Opera Software", "Opera GX Stable"))
+        firefox = os.path.join(roaming, "Mozilla", "Firefox", "Profiles")
+    elif platform == "darwin":
+        base = os.path.join(_HOME, "Library", "Application Support")
+        dirs = ("Google/Chrome", "Microsoft Edge", "BraveSoftware/Brave-Browser", "Vivaldi", "Chromium")
+        opera = (os.path.join(base, "com.operasoftware.Opera"), os.path.join(base, "com.operasoftware.OperaGX"))
+        firefox = os.path.join(base, "Firefox", "Profiles")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(_HOME, ".config")
+        dirs = ("google-chrome", "microsoft-edge", "BraveSoftware/Brave-Browser", "vivaldi", "chromium")
+        opera = (os.path.join(base, "opera"), os.path.join(base, "opera-gx"))
+        firefox = os.path.join(_HOME, ".mozilla", "firefox")
+    chromium = [(n, os.path.join(base, *d.split("/"))) for n, d in zip(names, dirs)]
+    return chromium, list(zip(("Opera", "Opera GX"), opera)), firefox
+
+
+_CHROMIUM, _OPERA, _FIREFOX_ROOT = _roots(sys.platform)
 
 
 @dataclass(frozen=True)

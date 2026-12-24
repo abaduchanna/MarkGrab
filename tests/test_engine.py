@@ -1,5 +1,6 @@
 import functools
 import http.server
+import os
 import subprocess
 import threading
 
@@ -22,7 +23,7 @@ PAGES = {
 @pytest.fixture(scope="module")
 def server(tmp_path_factory):
     root = tmp_path_factory.mktemp("www")
-    subprocess.run([f"{FF}\\ffmpeg.exe", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=1920x1080:d=2:r=15",
+    subprocess.run([os.path.join(FF, engine.FFMPEG), "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=1920x1080:d=2:r=15",
                     "-f", "lavfi", "-i", "sine=d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
                     "-shortest", str(root / "v1080.mp4")], check=True)
     handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(root))

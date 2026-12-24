@@ -28,6 +28,7 @@ from . import ads, chunked, sniff
 chunked.install()  # plain http(s) files download as up to 32 parallel byte ranges
 
 NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+FFMPEG = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
 
 
 class NoMedia(Exception):
@@ -109,7 +110,7 @@ class Config:
 def ffmpeg_dir() -> str | None:
     here = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else __file__)
     for d in (os.path.join(here, "bin"), os.path.join(os.path.dirname(here), "bin"), here):
-        if os.path.isfile(os.path.join(d, "ffmpeg.exe")):
+        if os.path.isfile(os.path.join(d, FFMPEG)):
             return d
     exe = shutil.which("ffmpeg")
     return os.path.dirname(exe) if exe else None
@@ -182,7 +183,7 @@ def _ydl(url: str, cfg: Config, cancel: threading.Event, progress: Progress, out
 def _probe(path: str) -> tuple[int, str, bool]:
     """(height, container extension, has_video)."""
     ff = ffmpeg_dir()
-    exe = os.path.join(ff, "ffmpeg.exe") if ff else "ffmpeg"  # only ffmpeg is bundled: read its stream banner
+    exe = os.path.join(ff, FFMPEG) if ff else "ffmpeg"  # only ffmpeg is bundled: read its stream banner
     ext = os.path.splitext(path)[1].lstrip(".").lower()
     try:
         r = subprocess.run([exe, "-hide_banner", "-i", path], capture_output=True, text=True, errors="ignore",
@@ -199,7 +200,7 @@ _DUR = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 def _duration_of(args: list[str], timeout: int) -> float | None:
     """Ask ffmpeg for the length of a file or stream. None when unknown (live streams, errors)."""
     ff = ffmpeg_dir()
-    exe = os.path.join(ff, "ffmpeg.exe") if ff else "ffmpeg"
+    exe = os.path.join(ff, FFMPEG) if ff else "ffmpeg"
     try:
         r = subprocess.run([exe, "-hide_banner", *args], capture_output=True, text=True, errors="ignore",
                            timeout=timeout, creationflags=NO_WINDOW)
@@ -236,7 +237,7 @@ def enforce(path: str, cfg: Config) -> str:
     if not has_video or (ext == "mp4" and height <= cfg.max_height):
         return path
     ff = ffmpeg_dir()
-    exe = os.path.join(ff, "ffmpeg.exe") if ff else "ffmpeg"
+    exe = os.path.join(ff, FFMPEG) if ff else "ffmpeg"
     final = os.path.splitext(path)[0] + ".mp4"
     tmp = os.path.splitext(path)[0] + ".enforce.mp4"
     if height <= cfg.max_height:  # only the container is wrong: try a lossless remux first

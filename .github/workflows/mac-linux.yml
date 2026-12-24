@@ -1,0 +1,112 @@
+name: Mac & Linux
+
+# The Windows installer is built and released with build.ps1. Publishing that
+# release starts this workflow, which adds the Mac and Linux files to it.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Intel on purpose: it also runs on Apple-silicon Macs (Rosetta), and
+          # Apple-silicon runners were not available on Dec 22-23.
+          - { os: macOS, runner: macos-15-intel }
+          - { os: Linux, runner: ubuntu-22.04 }
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Linux desktop libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q xvfb imagemagick ffmpeg libegl1 libgl1 libdbus-1-3 libxkbcommon-x11-0 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \
+            libxcb-shape0 libxcb-xinerama0 libxcb-xfixes0
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pillow imageio-ffmpeg
+
+      # imageio-ffmpeg ships a self-contained ffmpeg, so users need not install one.
+      - name: Get ffmpeg to bundle
+        run: |
+          mkdir -p build_cache/bin
+          cp "$(python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" build_cache/bin/ffmpeg
+          chmod +x build_cache/bin/ffmpeg
+          build_cache/bin/ffmpeg -version | head -1
+
+      - name: Test
+        run: QT_QPA_PLATFORM=offscreen PATH="$PWD/build_cache/bin:$PATH" python -m pytest -q
+
+      - name: Build
+        run: |
+          python -m PyInstaller --noconfirm --clean --windowed --noupx --name MarkGrab \
+            --icon assets/markgrab.ico --add-data "assets/markgrab.ico:assets" \
+            --osx-bundle-identifier com.3sverse.markgrab \
+            --collect-submodules yt_dlp --collect-data yt_dlp --collect-all curl_cffi --collect-all playwright \
+            --exclude-module tkinter --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.QtQuick \
+            --exclude-module PySide6.Qt3DCore --exclude-module PySide6.QtCharts --exclude-module PySide6.QtMultimedia \
+            run.py
+          if [ "$RUNNER_OS" = macOS ]; then root=dist/MarkGrab.app/Contents/MacOS; else root=dist/MarkGrab; fi
+          mkdir -p "$root/bin" && cp build_cache/bin/ffmpeg "$root/bin/"
+          # The bundle changed after PyInstaller signed it, so sign it again (ad hoc).
+          if [ "$RUNNER_OS" = macOS ]; then codesign --force --deep -s - dist/MarkGrab.app; fi
+          echo "BIN=$root/MarkGrab" >> "$GITHUB_ENV"
+
+      - name: Self-test and start the packaged app
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then export DISPLAY=:99; Xvfb :99 -screen 0 1440x900x24 & sleep 2; fi
+          "$BIN" --selftest selftest.txt; cat selftest.txt; echo
+          grep -q '^OK$' selftest.txt
+          grep -q '^ffmpeg_dir .*bin$' selftest.txt
+          "$BIN" > app.log 2>&1 &
+          pid=$!
+          sleep 20
+          if [ "$RUNNER_OS" = macOS ]; then screencapture -x screen.png || true; else import -window root screen.png || true; fi
+          cat app.log
+          kill -0 $pid || { echo "::error::MarkGrab closed during startup"; exit 1; }
+          kill $pid
+
+      - name: Keep the startup screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screen-${{ matrix.os }}
+          path: |
+            screen.png
+            app.log
+            selftest.txt
+          retention-days: 5
+          if-no-files-found: ignore
+
+      - name: Package and add to the release
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            mkdir dmg && cp -R dist/MarkGrab.app dmg/ && ln -s /Applications dmg/Applications
+            out=MarkGrab-macOS.dmg
+            hdiutil create -volname MarkGrab -srcfolder dmg -ov -format UDZO "$out"
+          else
+            out=MarkGrab-Linux-x64.tar.gz
+            tar -C dist -czf "$out" MarkGrab
+          fi
+          tag="${{ github.event.release.tag_name }}"
+          [ -n "$tag" ] || tag=$(gh release view --json tagName -q .tagName)
+          gh release upload "$tag" "$out" --clobber

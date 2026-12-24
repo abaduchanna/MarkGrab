@@ -1,10 +1,17 @@
 #define AppName "MarkGrab"
-#define AppVersion "1.3.1"
+#define AppVersion "1.3.2"
 
 [Setup]
 AppId={{B7C1E0A2-5D3F-4C8B-9A61-3D5E7F10A2C4}
 AppName={#AppName}
 AppVersion={#AppVersion}
+AppPublisher=3SVerse
+AppPublisherURL=https://3sverse.com
+AppSupportURL=https://github.com/abaduchanna/MarkGrab
+VersionInfoVersion={#AppVersion}
+VersionInfoCompany=3SVerse
+VersionInfoDescription={#AppName} Setup
+VersionInfoProductName={#AppName}
 DefaultDirName={autopf}\{#AppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest

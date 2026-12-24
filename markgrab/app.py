@@ -1327,7 +1327,7 @@ class Window(QMainWindow):
         m = QMenu(self)
         if r["status"] == st.DONE and os.path.isfile(r["path"]):
             m.addAction("Play video", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(r["path"])))
-            m.addAction("Show in folder", lambda: os.startfile(os.path.dirname(r["path"])))
+            m.addAction("Show in folder", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(r["path"]))))
         m.addAction("Open page in browser", lambda: QDesktopServices.openUrl(QUrl(r["url"])))
         m.addAction("Copy link", lambda: QGuiApplication.clipboard().setText(r["url"]))
         if r["error"]:

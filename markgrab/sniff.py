@@ -28,9 +28,10 @@ class Sniffed:
     direct: list[str] = field(default_factory=list)  # URLs that are the media itself
     embeds: list[str] = field(default_factory=list)  # iframes / player pages to try next
     durs: dict[str, float] = field(default_factory=dict)  # seconds, where the browser could read them
+    skipped: set[str] = field(default_factory=set)  # found in an ad container: the text scan must not re-add them
 
     def add_direct(self, u: str) -> None:
-        if u and u not in self.direct and not ads.is_ad_url(u):
+        if u and u not in self.direct and u not in self.skipped and not ads.is_ad_url(u):
             self.direct.append(u)
 
     def add_embed(self, u: str) -> None:
@@ -70,6 +71,7 @@ class _Tags(HTMLParser):
     def handle_starttag(self, tag, attrs):
         a = {k.lower(): v for k, v in attrs if v is not None}
         if tag in ("video", "source", "iframe", "embed") and ads.is_ad_attr(a.get("class"), a.get("id")):
+            self.out.skipped.add(self._abs(a.get("src")))
             return  # an ad container
         if tag == "meta":
             key = (a.get("property") or a.get("name") or "").lower()
